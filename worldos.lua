@@ -4658,11 +4658,27 @@ return function(items, getExtras, allowed, blocked, balance, version, svc)
             end
             return table.concat(parts,'\0')
         end
+        function pm.dungeonPath(w)
+            local path=(w.path or ''):gsub('^/+',''):lower()
+            return path=='apps/fightsanddungeons.lua' or path=='apps/fightsanddungeons_alpha2.lua' or path=='apps/fightsanddungeons' or path=='apps/fightsanddungeons_alpha2'
+        end
+        function pm.appProtocol(p)
+            if p==nil then return true end
+            if type(p)~='string' or #p>64 or #p==0 then return false end
+            local u=p:upper()
+            return not (u:match('^WORLDOS') or u:match('^WORLD_WEB') or u:match('^WORLDWEB') or u:match('^WORLD_CHAT') or u:match('^FAD_') or u=='DNS')
+        end
+        function pm.appNetworkEvent(w,protocol)
+            if protocol=='FAD_ALPHA_2' and pm.nativeOwner==w and pm.dungeonPath(w) then return true end
+            if not pm.appProtocol(protocol) then return false end
+            for name in pairs(w.appModems or {}) do if rednet.isOpen(name) then return true end end
+            return false
+        end
         local function resumeApp(w,...)
             if w.closed or w.done then return end
             local event=select(1,...)
             if w.path and event=='timer' then local token=select(2,...); if not w.timers[token] then return end; w.timers[token]=nil end
-            if w.path and event and event~='timer' and event~='key' and event~='key_up' and event~='char' and event~='paste' and event~='mouse_click' and event~='mouse_up' and event~='mouse_drag' and event~='mouse_scroll' and event~='__worldos_payment' and not ((event=='world3d_native_frame' or event=='worldgpu_input') and pm.nativeOwner==w) and not (event=='rednet_message' and select(4,...)=='FAD_ALPHA_1' and pm.nativeOwner==w and w.path:gsub('^/+','')=='apps/FightsAndDungeons.lua') then return end
+            if w.path and event and event~='timer' and event~='key' and event~='key_up' and event~='char' and event~='paste' and event~='mouse_click' and event~='mouse_up' and event~='mouse_drag' and event~='mouse_scroll' and event~='__worldos_payment' and not ((event=='world3d_native_frame' or event=='worldgpu_input') and pm.nativeOwner==w) and not (event=='rednet_message' and pm.appNetworkEvent(w,select(4,...))) and event~='peripheral' and event~='peripheral_detach' then return end
             local ev=select(1,...)
             if ev and w.filter and w.filter~=ev and ev~='terminate' then return end
             local beforeStatus=status
@@ -6482,6 +6498,97 @@ function a.status() return backend,lastError end
 return a
 end
 
+-- Hardware compatibility facade: discovery for all devices, safe speaker and
+-- modem methods, virtual Rednet leases. Never expose raw peripheral methods.
+function pm.appHardware(w,osapi)
+    local p,r={},{}
+    local wrappers=setmetatable({}, {__mode='k'})
+    w.appModems={}
+    local function present(name) return type(name)=='string' and peripheral.isPresent(name) end
+    local function has(name,kind)
+        if not present(name) then return false end
+        if peripheral.hasType then return peripheral.hasType(name,kind) end
+        for _,t in ipairs({peripheral.getType(name)}) do if t==kind then return true end end
+        return false
+    end
+    local function nameOf(v) return type(v)=='table' and wrappers[v] or type(v)=='string' and v or nil end
+    function p.getNames() return peripheral.getNames() end
+    function p.isPresent(n) return present(nameOf(n)) end
+    function p.getType(n) n=nameOf(n);if present(n) then return peripheral.getType(n) end end
+    function p.hasType(n,t) return has(nameOf(n),t) end
+    function p.getName(v) return wrappers[v] end
+    local function methods(n)
+        local out={};if not present(n) then return out end
+        local available={};for _,m in ipairs(peripheral.getMethods(n) or {}) do available[m]=true end
+        local function add(m) if available[m] then out[#out+1]=m end end
+        if has(n,'modem') then add('isWireless') end
+        if has(n,'speaker') then add('playNote');add('playSound') end
+        -- Read-only metadata for other common peripherals.
+        if has(n,'monitor') then add('getSize');add('isColor');add('isColour') end
+        if has(n,'drive') then add('getDiskLabel');add('hasData');add('isDiskPresent') end
+        if has(n,'inventory') then add('size');add('list');add('getItemDetail') end
+        if has(n,'fluid_storage') then add('tanks') end
+        if has(n,'energy_storage') then add('getEnergy');add('getEnergyCapacity') end
+        return out
+    end
+    function p.getMethods(n) n=nameOf(n);if present(n) then return methods(n) end end
+    function p.call(n,m,...)
+        n=nameOf(n);assert(present(n),'Periferico no disponible')
+        local allowed=false;for _,v in ipairs(methods(n)) do if v==m then allowed=true;break end end
+        assert(allowed,'Metodo no autorizado: '..tostring(m))
+        if m=='playNote' or m=='playSound' then
+            local a,vol,pitch=...;assert(type(a)=='string' and #a<=128,'Sonido invalido')
+            assert(vol==nil or (type(vol)=='number' and vol>=0 and vol<=1),'Volumen invalido')
+            assert(pitch==nil or (type(pitch)=='number' and pitch>=0 and pitch<=(m=='playNote' and 24 or 2)),'Tono invalido')
+            if w.appSpeakerAt and os.epoch('utc')-w.appSpeakerAt<40 then return false end
+            w.appSpeakerAt=os.epoch('utc')
+        end
+        return peripheral.call(n,m,...)
+    end
+    function p.wrap(n)
+        n=nameOf(n);if not present(n) then return nil end
+        local obj={};wrappers[obj]=n
+        for _,m in ipairs(methods(n)) do local method=m;obj[method]=function(...) return p.call(n,method,...) end end
+        return obj
+    end
+    function p.find(kind,filter)
+        assert(type(kind)=='string','Tipo invalido');local result={}
+        for _,n in ipairs(p.getNames()) do if has(n,kind) then local obj=p.wrap(n);if obj and (not filter or filter(n,obj)) then result[#result+1]=obj end end end
+        return table.unpack(result)
+    end
+    function r.open(n)
+        assert(has(n,'modem'),'No hay modem en '..tostring(n))
+        if not rednet.isOpen(n) then rednet.open(n) end;w.appModems[n]=true
+    end
+    function r.close(n) if n then w.appModems[n]=nil else w.appModems={} end end
+    function r.isOpen(n)
+        if n then return w.appModems[n]==true and rednet.isOpen(n) end
+        for name in pairs(w.appModems) do if rednet.isOpen(name) then return true end end;return false
+    end
+    local function packet(message,protocol)
+        assert(pm.appProtocol(protocol),'Protocolo reservado por WorldOS')
+        assert(r.isOpen(),'Abre un modem primero')
+        local ok,encoded=pcall(textutils.serialize,message);assert(ok and #encoded<=65536,'Mensaje no valido o demasiado grande')
+        local now=os.epoch('utc');if not w.appNetAt or now-w.appNetAt>=1000 then w.appNetAt=now;w.appNetCount=0 end
+        w.appNetCount=w.appNetCount+1;return w.appNetCount<=100
+    end
+    function r.send(to,message,protocol)
+        assert(type(to)=='number' and to>=0 and to<=2147483647 and to%1==0,'ID invalido')
+        if not packet(message,protocol) then return false end;return rednet.send(to,message,protocol)
+    end
+    function r.broadcast(message,protocol) if not packet(message,protocol) then return false end;return rednet.broadcast(message,protocol) end
+    function r.receive(protocol,timeout)
+        if type(protocol)=='number' and timeout==nil then timeout=protocol;protocol=nil end
+        assert(pm.appProtocol(protocol),'Protocolo reservado por WorldOS')
+        local timer=timeout and osapi.startTimer(timeout)
+        while true do
+            local e,a,b,c=osapi.pullEvent()
+            if e=='rednet_message' and pm.appProtocol(c) and (not protocol or c==protocol) then if timer then osapi.cancelTimer(timer) end;return a,b,c end
+            if e=='timer' and a==timer then return nil end
+        end
+    end
+    return p,r
+end
 function pm.api(w)
     local function copy(t) local r={} for k,v in pairs(t or {}) do r[k]=v end return r end
     local function str(v,n) assert(type(v)=='string','Se esperaba texto'); return v:sub(1,n) end
@@ -6575,6 +6682,7 @@ function pm.api(w)
         tonumber=tonumber,tostring=tostring,type=type,unpack=table.unpack,math=copy(math),string=copy(string),table=copy(table),
         colors=copy(colors),colours=copy(colors),keys=copy(keys),bit32=copy(bit32),print=print,write=write,read=read}
     env.string.dump=nil; env.os.sleep=sleepApp
+    env.peripheral,env.rednet=pm.appHardware(w,osapi)
     -- Compatibility layer: flat, private files only. Never forward arbitrary paths to host fs.
     local function privateName(p)
         assert(type(p)=='string','Ruta invalida'); p=p:gsub('^/+','')
@@ -6611,7 +6719,7 @@ function pm.api(w)
         function h.close() check(); if mode~='r' then data.write(p,v) end; closed=true end
         return h
     end
-    env.textutils={}; for _,name in ipairs({'formatTime','serialize','serialise','serializeJSON','serialiseJSON','unserializeJSON','unserialiseJSON'}) do if textutils[name] then env.textutils[name]=textutils[name] end end
+    env.textutils={}; for _,name in ipairs({'formatTime','serialize','serialise','unserialize','unserialise','serializeJSON','serialiseJSON','unserializeJSON','unserialiseJSON'}) do if textutils[name] then env.textutils[name]=textutils[name] end end
     -- WorldGPU: restricted fullscreen adapter for native DirectGPU applications.
     -- A virtual display/model handle never exposes the system display or other models.
     local native={}
@@ -6700,16 +6808,24 @@ function pm.api(w)
     -- No arbitrary peripheral, filesystem, HTTP or other Rednet protocols.
     local dungeon={}
     local function gameOwn()
-        assert(w.path:gsub('^/+','')=='apps/FightsAndDungeons.lua' and pm.nativeOwner==w,'WorldDungeon no autorizado')
+        assert(pm.dungeonPath(w) and pm.nativeOwner==w,'WorldDungeon no autorizado')
     end
-    function dungeon.available() return rednet.isOpen() end
+    function dungeon.available()
+        -- Discover newly attached modems, even when the OS booted offline.
+        local open=false
+        for _,m in ipairs({peripheral.find('modem')}) do
+            local name=peripheral.getName(m)
+            if name then local ok=pcall(function() if not rednet.isOpen(name) then rednet.open(name) end;open=rednet.isOpen(name) or open end) end
+        end
+        return open
+    end
     local function packet(msg)
         gameOwn(); assert(type(msg)=='table','Paquete invalido')
         local t=msg.type; local r={type=t}
-        if t=='DISCOVER' or t=='JOIN' then r.nonce=num(msg.nonce,0,99999999999999)
+        if t=='DISCOVER' or t=='JOIN' then r.nonce=num(msg.nonce,0,99999999999999);if t=='JOIN' then assert(msg.mode=='solo' or msg.mode=='coop','Modo invalido');r.mode=msg.mode end
         elseif t=='LEAVE' or t=='INPUT' then r.token=str(msg.token,100)
             if t=='INPUT' then
-                assert(type(msg.commands)=='table' and #msg.commands<=16,'Lote invalido');r.commands={}
+                r.level=num(msg.level,1,4);assert(r.level%1==0,'Nivel invalido');assert(type(msg.commands)=='table' and #msg.commands<=16,'Lote invalido');r.commands={}
                 for i=1,#msg.commands do local c=msg.commands[i];assert(type(c)=='table','Comando invalido')
                     r.commands[i]={seq=num(c.seq,1,100000000),f=num(c.f,-1,1),s=num(c.s,-1,1),yaw=num(c.yaw,-7,7),pitch=num(c.pitch,-.9,.9),gun=num(c.gun,1,2),fire=c.fire==true,jump=c.jump==true,run=c.run==true,reload=c.reload==true}
                 end
@@ -6717,15 +6833,15 @@ function pm.api(w)
         else error('Mensaje no permitido') end
         local tnow=os.epoch('utc');if w.fadNetAt and tnow-w.fadNetAt<40 and t~='LEAVE' then return nil end;w.fadNetAt=tnow;return r
     end
-    function dungeon.send(to,msg) local r=packet(msg); if r and rednet.isOpen() then return rednet.send(num(to,0,2147483647),r,'FAD_ALPHA_1') end; return false end
-    function dungeon.broadcast(msg) assert(type(msg)=='table' and msg.type=='DISCOVER','Solo descubrimiento');local r=packet(msg);if r and rednet.isOpen() then rednet.broadcast(r,'FAD_ALPHA_1');return true end;return false end
+    function dungeon.send(to,msg) local r=packet(msg); if r and (rednet.isOpen() or dungeon.available()) then return rednet.send(num(to,0,2147483647),r,'FAD_ALPHA_2') end; return false end
+    function dungeon.broadcast(msg) assert(type(msg)=='table' and msg.type=='DISCOVER','Solo descubrimiento');local r=packet(msg);if r and (rednet.isOpen() or dungeon.available()) then rednet.broadcast(r,'FAD_ALPHA_2');return true end;return false end
     local function gameAudio() gameOwn();if not w.fadAudio then w.fadAudio=createFadAudio(svc.log) end;return w.fadAudio end
     function dungeon.audio(name) return gameAudio().play(name) end
     function dungeon.audioTick() gameAudio().tick() end
     function dungeon.audioStatus() return gameAudio().status() end
     function dungeon.stopAudio(ch) gameOwn();num(ch,1,3);if w.fadAudio then w.fadAudio.stop(ch) end end
     env.require=function(name)
-        if name=='WorldDungeon' and w.path:gsub('^/+','')=='apps/FightsAndDungeons.lua' then return dungeon end
+        if (name=='WorldDungeon' or name=='WorldDungeons') and pm.dungeonPath(w) then return dungeon end
         if name=='WorldGPU' then return native end
         if name=='WorldOS' then return api elseif name=='WorldTorUI' then return ui elseif name=='WorldPay' then return api.pay end
         error('Modulo no disponible: '..tostring(name),2)
