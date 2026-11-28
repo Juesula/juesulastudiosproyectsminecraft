@@ -4236,7 +4236,38 @@ perform_system_update = function(stage)
         assert(not fs.isReadOnly(target), "El OS es de solo lectura")
         if fs.exists(temp) then fs.delete(temp) end
         stage("download")
-        assert(shell.run("wget", WORLDOS_UPDATE_URL, temp) and fs.exists(temp) and not fs.isDir(temp), "No se pudo descargar la actualizacion")
+        local wgetOk, wgetResult = pcall(shell.run, "wget", WORLDOS_UPDATE_URL, temp)
+        if not (wgetOk and wgetResult and fs.exists(temp) and not fs.isDir(temp) and fs.getSize(temp)>0) then
+            if fs.exists(temp) then fs.delete(temp) end
+            assert(http and http.get, "HTTP desactivado en CC:Tweaked")
+            local response, reason, failure = http.get(WORLDOS_UPDATE_URL, nil, true)
+            if not response then
+                local code = failure and failure.getResponseCode and failure.getResponseCode()
+                if failure then pcall(failure.close) end
+                error("GitHub HTTP " .. tostring(code or "") .. ": " .. tostring(reason or "sin respuesta"), 0)
+            end
+            local readOk, source = pcall(response.readAll)
+            pcall(response.close)
+            assert(readOk and type(source)=="string" and #source>0, "No se pudo leer GitHub: " .. tostring(source))
+            local valid, syntax = load(source, "@" .. target, "t", _ENV)
+            assert(valid, "Archivo Lua invalido: " .. tostring(syntax))
+            local free = fs.getFreeSpace(temp)
+            -- Only discard an older backup when the new download is already validated
+            -- and this will make room. The running OS remains untouched.
+            if type(free)=="number" and free<#source and fs.exists(backup) and not fs.isDir(backup) and free+fs.getSize(backup)>=#source then
+                fs.delete(backup)
+                free=fs.getFreeSpace(temp)
+            end
+            if type(free)=="number" and free<#source then
+                error("Espacio insuficiente: " .. free .. " B libres; descarga " .. #source .. " B", 0)
+            end
+            local out, why = fs.open(temp, "wb")
+            assert(out, "No se pudo guardar: " .. tostring(why))
+            local wrote, writeErr = pcall(out.write, source)
+            local closed, closeErr = pcall(out.close)
+            if not wrote or not closed then error("Error de disco: " .. tostring(writeErr or closeErr), 0) end
+            assert(fs.getSize(temp)==#source, "Descarga incompleta en disco")
+        end
         stage("verify")
         local f = assert(fs.open(temp, "r"), "No se pudo leer la descarga")
         local source = f.readAll(); f.close()
@@ -4246,8 +4277,8 @@ perform_system_update = function(stage)
         stage("install")
         -- Both staging files are outside startup so CraftOS cannot run them at boot.
         if fs.exists(backup) then fs.delete(backup) end
-        fs.copy(target, backup)
-        fs.delete(target); moved = true
+        -- Move the current OS to its backup instead of allocating a third copy.
+        moved = true; fs.move(target, backup)
         fs.move(temp, target); installed = true
     end)
     if not ok then
@@ -7045,7 +7076,9 @@ end
                 text('Reiniciando automaticamente...',x+28,y+158,13,C.white)
             elseif u.phase=='error' then
                 rect(bx,by,bw,7,C.red)
-                text(short(u.message or 'Error de descarga',55),x+28,y+150,11,{250,177,177})
+                local detail=(u.message or 'Error de descarga'):gsub('^.-:%d+: ','',1)
+                text(detail:sub(1,55),x+28,y+144,11,{250,177,177})
+                if #detail>55 then text(detail:sub(56,110),x+28,y+157,11,{250,177,177}) end
                 button('Volver',mx-50,y+179,100,28,C.panel)
                 u.dismiss={mx-50,y+179,100,28}
             else
