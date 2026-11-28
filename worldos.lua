@@ -20,7 +20,7 @@ local modem_present = false
 local NOTIF_CFG = "/world_data/notifications.cfg"
 local notifications_enabled = true
 local notification_history = {}
-local WORLDOS_UPDATE_PASTEBIN = "Cq3QziiJ"
+local WORLDOS_UPDATE_URL = "https://raw.githubusercontent.com/Juesula/juesulastudiosproyectsminecraft/main/worldos.lua"
 local WORLDOS_UPDATE_TARGET = "/" .. ((shell.getRunningProgram and shell.getRunningProgram()) or "startup/os"):gsub("^/+", "")
 
 print("WorldOS " .. WORLDOS_VERSION .. " - Inicializando hardware...")
@@ -4236,7 +4236,7 @@ perform_system_update = function(stage)
         assert(not fs.isReadOnly(target), "El OS es de solo lectura")
         if fs.exists(temp) then fs.delete(temp) end
         stage("download")
-        assert(shell.run("pastebin", "get", WORLDOS_UPDATE_PASTEBIN, temp) and fs.exists(temp) and not fs.isDir(temp), "No se pudo descargar la actualizacion")
+        assert(shell.run("wget", WORLDOS_UPDATE_URL, temp) and fs.exists(temp) and not fs.isDir(temp), "No se pudo descargar la actualizacion")
         stage("verify")
         local f = assert(fs.open(temp, "r"), "No se pudo leer la descarga")
         local source = f.readAll(); f.close()
@@ -4261,7 +4261,7 @@ perform_system_update = function(stage)
         pcall(write_log, "Error de actualizacion: " .. tostring(err), "ERROR")
         return false, tostring(err)
     end
-    pcall(write_log, "Sistema actualizado desde Pastebin " .. WORLDOS_UPDATE_PASTEBIN, "UPDATE")
+    pcall(write_log, "Sistema actualizado desde GitHub " .. WORLDOS_UPDATE_URL, "UPDATE")
     return true, "Actualizacion instalada"
 end
 
@@ -6921,7 +6921,7 @@ end
             local labels={prepare='Preparando actualizacion',download='Descargando WorldOS',verify='Verificando archivo Lua',install='Instalando nueva version',done='Actualizacion completada',error='No se pudo actualizar'}
             local label=labels[u.phase] or 'Actualizando WorldOS'
             text(label,mx-math.floor(#label*5),y+70,19,C.white,true)
-            text('WorldOS  |  Pastebin Cq3QziiJ',x+28,y+103,12,{175,198,229})
+            text('WorldOS  |  GitHub / main',x+28,y+103,12,{175,198,229})
             local bx,by,bw=x+28,y+132,364
             round(bx,by,bw,7,3,{53,73,101})
             if u.phase=='done' then
@@ -6987,7 +6987,7 @@ end
             elseif w.tab=='Sistema' then
                 row('Nombre del equipo',os.getComputerLabel() or 'Sin nombre','Cambiar',function() field('Nombre del equipo',false,function(v) if v~='' then os.setComputerLabel(v); svc.log('Nombre cambiado: '..v,'CONFIG'); message('Nombre actualizado') end end) end,1)
                 row('WorldOS '..version,'ID '..os.getComputerID()..' | Desktop','Acerca de',function() focus(about) end,2)
-                row('Actualizaciones','Nueva version desde Pastebin','Actualizar',function() field('Guarda tu trabajo. Escribe SI para actualizar',false,function(v) if v:upper()=='SI' then pm.startUpdate() else message('Actualizacion cancelada') end end) end,3)
+                row('Actualizaciones','Nueva version desde GitHub','Actualizar',function() field('Guarda tu trabajo. Escribe SI para actualizar',false,function(v) if v:upper()=='SI' then pm.startUpdate() else message('Actualizacion cancelada') end end) end,3)
                 row('Energia','Apagar o reiniciar el equipo','Abrir',function() w.page=2; dirty=true end,4)
                 if w.page==2 then
                     for i=#configHits,7,-1 do configHits[i]=nil end
