@@ -1192,15 +1192,20 @@ end
 local function worldweb_host_daemon()
     -- Both protocols use the same confined document root. Never interpret page text as Lua.
     local function pagePath(route)
-        if route==nil or route=='' or route=='/' then return '/www/index.txt' end
+        if route==nil or route=='' or route=='/' then route='/index' end
         if type(route)~='string' or #route>120 or not route:match('^/[%w_./%-]+$') or route:find('//',1,true) or route:sub(-1)=='/' then return nil end
         for segment in route:gmatch('[^/]+') do if segment=='.' or segment=='..' then return nil end end
-        return '/www'..route..'.txt'
+        local base=route:gsub('%.txt$',''):gsub('%.html$','')
+        if base=='/domain' or base=='/' then return nil end
+        local path='/www'..base..'.txt'
+        local html='/www'..base..'.html'
+        if not fs.exists(path) and fs.exists(html) and not fs.isDir(html) then return html end
+        return path
     end
     local function readPage(route)
         local path=pagePath(route)
         if not path then return nil,400,'Ruta invalida' end
-        if not fs.exists(path) or fs.isDir(path) then return nil,404,'Pagina no encontrada' end
+        if not fs.exists(path) or fs.isDir(path) then return nil,404,'Falta '..path end
         if fs.getSize(path)>65536 then return nil,413,'Pagina supera 64 KiB' end
         local f=fs.open(path,'r');if not f then return nil,500,'No se pudo leer la pagina' end
         local content=f.readAll();f.close();return content,200
@@ -2836,7 +2841,8 @@ local function app_web_server()
         local domain_label = domain ~= "" and ("world://" .. domain) or "(sin dominio)"
         print("  Tu URL: world://" .. os.getComputerID())
         print("  Dominio: " .. domain_label)
-        print("  Estado: DETENIDO")
+        print("  Estado: " .. (HOST_STATE.web_enabled and "ONLINE" or "DETENIDO"))
+        print("  index.txt: " .. (fs.exists(WEB_PATH) and not fs.isDir(WEB_PATH) and "OK" or "FALTA (opcion 1)"))
         print("")
         print("")
         
@@ -2881,6 +2887,9 @@ local function app_web_server()
             if not modem_present then
                 print("\n[] Necesitas módem para hostear.")
                 play_sound("error")
+                wait()
+            elseif not (fs.exists(WEB_PATH) and not fs.isDir(WEB_PATH)) and not (fs.exists('/www/index.html') and not fs.isDir('/www/index.html')) then
+                print("\nFalta /www/index.txt. Crea y guarda la pagina con la opcion 1.")
                 wait()
             else
                 HOST_STATE.web_enabled = true
@@ -6691,6 +6700,7 @@ pm.web=(function()
         local host,path=value:match('^([^/]+)(.*)$');if not host or #host>64 or not host:match('^[%w_%.%-]+$') or host:find('..',1,true) then return nil,'Dominio invalido' end
         if (host=='home' or host=='bookmarks' or host=='guide') and path=='' then return {url='world://'..host,home=true} end
         if path=='/' then path='' end
+        if path:sub(-4)=='.txt' then path=path:sub(1,-5) elseif path:sub(-5)=='.html' then path=path:sub(1,-6) end
         if path~='' then
             if #path>120 or not path:match('^/[%w_./%-]+$') or path:find('//',1,true) or path:sub(-1)=='/' then return nil,'Ruta invalida' end
             for seg in path:gmatch('[^/]+') do if seg=='.' or seg=='..' then return nil,'Ruta invalida' end end
