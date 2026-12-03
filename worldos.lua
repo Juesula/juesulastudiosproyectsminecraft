@@ -1225,7 +1225,8 @@ local function worldweb_host_daemon()
             if p3=='WORLD_WEB_V2' and type(p2)=='table' and type(p2.token)=='string' and #p2.token<=100 then
                 if p2.action=='GET' then
                     HOST_STATE.web_requests=HOST_STATE.web_requests+1
-                    local content,status,err=readPage(p2.path)
+                    local content,status,err
+                    if p2.domain and p2.domain~=domainName() then status,err=404,'Dominio no alojado' else content,status,err=readPage(p2.path) end
                     rednet.send(p1,{action='PAGE',token=p2.token,status=status,content=content,error=err},p3)
                     pcall(write_log,'Peticion WorldWeb 2 desde ID '..p1,'WEB')
                 elseif p2.action=='RESOLVE' and type(p2.domain)=='string' then
@@ -1828,31 +1829,36 @@ local function app_worldai()
         if capability.mode == "media" then
             local credits = load_ai_credits() or 0
             if credits <= 0 then
-                return "Créditos de IA agotados."
+                return "Créditos de IA agotados.", false
             end
             local cost = math.max(1, math.ceil(#tostring(prompt) / 200))
             if credits - cost < 0 then
-                return "Créditos insuficientes para esta solicitud."
+                return "Créditos insuficientes para esta solicitud.", false
             end
             save_ai_credits(credits - cost)
         end
         table.insert(memory, {role = "user", content = prompt})
         local hw = load_hardware_config()
-        rednet.send(server_id, {action = "ASK", messages = memory, hw = hw}, "WORLDOS_AI")
-        local timer = os.startTimer(6)
+        local rid = tostring(os.getComputerID())..":"..tostring(os.epoch("utc"))..":"..tostring(math.random(1,999999))
+        rednet.send(server_id, {action = "ASK", request_id = rid, messages = memory, hw = hw}, "WORLDOS_AI")
+        local timer = os.startTimer(90)
         while true do
             local ev = {os.pullEvent()}
             if ev[1] == "timer" and ev[2] == timer then
-                return "Tiempo de espera agotado."
-            elseif ev[1] == "rednet_message" and ev[4] == "WORLDOS_AI" then
+                table.remove(memory)
+                return "Tiempo de espera agotado.", false
+            elseif ev[1] == "rednet_message" and ev[4] == "WORLDOS_AI" and ev[2] == server_id then
                 local msg = ev[3]
-                if type(msg) == "table" then
-                    if msg.reply then
+                if type(msg) == "table" and (msg.request_id == rid or msg.request_id == nil) then
+                    if type(msg.reply) == "string" then
+                        os.cancelTimer(timer)
                         table.insert(memory, {role = "assistant", content = msg.reply})
-                        if #memory > 10 then table.remove(memory, 2) end
-                        return msg.reply
-                    elseif msg.error then
-                        return "Error: " .. msg.error
+                        while #memory > 9 do table.remove(memory, 2); table.remove(memory, 2) end
+                        return msg.reply, true
+                    elseif type(msg.error) == "string" then
+                        os.cancelTimer(timer)
+                        table.remove(memory)
+                        return "Error: " .. msg.error, false
                     end
                 end
             end
@@ -1896,9 +1902,9 @@ local function app_worldai()
             local prompt = read_with_home()
             io.write("Nombre de la app: ")
             local name = read_with_home()
-            local reply = ask_ai("Genera una app estilo v0.dev para CC:Tweaked. Responde solo con el codigo.\n" .. prompt)
+            local reply, success = ask_ai("Genera una app estilo v0.dev para CC:Tweaked. Responde solo con el codigo.\n" .. prompt)
             print("\nIA:\n" .. reply)
-            if name ~= "" and reply and not reply:find("Créditos") then
+            if name ~= "" and success then
                 rednet.send(server_id, {action = "DEPLOY_APP", name = name, content = reply, hw = load_hardware_config()}, "WORLDOS_AI")
                 print("\n[] App enviada para publicar.")
             end
@@ -1913,9 +1919,9 @@ local function app_worldai()
             if name == "" then
                 name = tostring(os.getComputerID())
             end
-            local reply = ask_ai("Genera una web WorldWeb 2.0, sin HTML, Markdown fences, ni Lua. Sintaxis: @title Nombre, @theme dark, @accent #4488ff, # Titulo, ## Seccion, texto normal, hero Titulo | Descripcion, card Titulo | Texto | /ruta, button Texto | world://123, progress 75 | Progreso, @color #ffffff, @align center, @reset. Una instruccion por linea. No uses comandos remotos. Devuelve solo el documento.\n" .. prompt)
+            local reply, success = ask_ai("Genera una web WorldWeb 2.0, sin HTML, Markdown fences, ni Lua. Sintaxis: @title Nombre, @theme dark, @accent #4488ff, # Titulo, ## Seccion, texto normal, hero Titulo | Descripcion, card Titulo | Texto | /ruta, button Texto | world://123, progress 75 | Progreso, @color #ffffff, @align center, @reset. Una instruccion por linea. No uses comandos remotos. Devuelve solo el documento.\n" .. prompt)
             print("\nIA:\n" .. reply)
-            if reply and not reply:find("Créditos") then
+            if success then
                 rednet.send(server_id, {action = "DEPLOY_WEB", name = name, content = reply, hw = load_hardware_config()}, "WORLDOS_AI")
                 print("\n[] Web enviada para publicar.")
             end
@@ -3056,6 +3062,124 @@ local function appstore_host_panel()
     end
 end
 
+-- World Studio publishing and cloud wallet bridge. Only trusted native UI calls it.
+local cloud_service=(function()
+    local C={};local P='WORLDOS_CLOUD_V1';local journal='/world_data/cloud_pending.json';local seq=0
+    local function rid() seq=seq+1;return os.getComputerID()..':'..os.epoch('utc')..':'..seq..':'..math.random(1,999999) end
+    local function put(path,data)
+        local tmp,bak=path..'.tmp',path..'.bak';if fs.exists(tmp) then fs.delete(tmp) end
+        local f=assert(fs.open(tmp,'w'));f.write(data);f.close()
+        if fs.exists(bak) then fs.delete(bak) end;if fs.exists(path) then fs.move(path,bak) end
+        local ok,e=pcall(fs.move,tmp,path);if not ok then if fs.exists(bak) then fs.move(bak,path) end;error(e) end
+    end
+    local function readFile(path) local f=fs.open(path,'r');if not f then return end;local s=f.readAll();f.close();return s end
+    local function pending()
+        if not fs.exists(journal) and fs.exists(journal..'.bak') then fs.move(journal..'.bak',journal) end
+        local raw=readFile(journal);return raw and assert(textutils.unserializeJSON(raw),'Registro cloud corrupto') or nil
+    end
+    local function save(j) put(journal,textutils.serializeJSON(j)) end
+    local function clear() if fs.exists(journal..'.bak') then fs.delete(journal..'.bak') end;if fs.exists(journal) then fs.delete(journal) end end
+    local function rpc(id,m,seconds)
+        if not rednet.isOpen() then return nil,'Sin modem' end
+        m.rid=m.rid or rid();local sent=rednet.send(id,m,P);if not sent then return nil,'No se pudo enviar' end
+        local timer=os.startTimer(seconds or 6)
+        while true do local e={os.pullEvent()};if e[1]=='timer' and e[2]==timer then return nil,'Servidor sin respuesta' end
+            if e[1]=='rednet_message' and e[2]==id and e[4]==P and type(e[3])=='table' and e[3].rid==m.rid then os.cancelTimer(timer);return e[3] end
+        end
+    end
+    function C.domain(d) return type(d)=='string' and #d<=64 and d:match('^[a-z0-9][a-z0-9%.%-]*%.[a-z][a-z0-9%-]*$') and not d:find('..',1,true) and not d:find('.-',1,true) and not d:find('-.',1,true) end
+    function C.appName(s) return type(s)=='string' and #s<=64 and s:match('^[%w_][%w_ .%-]*$') and not s:find('..',1,true) and s:match('%S$') end
+    function C.discover(kind,tier)
+        if not rednet.isOpen() then return false,'Conecta un modem' end
+        local token=rid();local result,seen={},{};rednet.broadcast({action='DISCOVER',rid=token,kind=kind,tier=tier},P);local timer=os.startTimer(2)
+        while true do local e={os.pullEvent()};if e[1]=='timer' and e[2]==timer then break end
+            local m=e[3];if e[1]=='rednet_message' and e[4]==P and type(m)=='table' and m.rid==token and m.action=='OFFER' and m.kind==kind and (not tier or m.tier==tier) and not seen[e[2]] and #result<20 then
+                seen[e[2]]=true;result[#result+1]={id=e[2],used=math.max(0,math.min(4,tonumber(m.used) or 4)),tier=m.tier,label=tostring(m.label or ''):sub(1,40)}
+            end
+        end
+        table.sort(result,function(a,b) if a.used==b.used then return a.id<b.id end;return a.used<b.used end);return true,result
+    end
+    function C.checkDomain(domain,except)
+        if except~=os.getComputerID() and C.localDomain() and C.localDomain():lower()==domain then return false,'Dominio en uso en este ordenador' end
+        if not rednet.isOpen() then return false,'Sin modem' end
+        local token=rid();rednet.broadcast({action='RESOLVE',domain=domain,token=token},'WORLD_WEB_V2');rednet.broadcast({action='CHECK',domain=domain},'WORLD_WEB_DNS');local timer=os.startTimer(1.5)
+        while true do local e={os.pullEvent()};if e[1]=='timer' and e[2]==timer then return true end
+            if e[1]=='rednet_message' and e[2]~=except and type(e[3])=='table' and e[3].domain==domain and ((e[4]=='WORLD_WEB_V2' and e[3].token==token and e[3].action=='RESOLVED') or e[4]=='WORLD_WEB_DNS') then os.cancelTimer(timer);return false,'Dominio en uso por otro servidor' end
+        end
+    end
+    function C.quote(id,kind,name,buy) local r,e=rpc(id,{action='QUOTE',kind=kind,name=name,buy=buy});if not r then return false,e end;if not r.ok or type(r.fee)~='number' or r.fee<0 or r.fee>100000000 or r.fee%1~=0 then return false,r.error or 'Precio invalido' end;return true,r end
+    local function apply(j,newStage)
+        -- No event yield between recording the balance transition and writing it.
+        local current=getSaldo();if math.abs(current-j.before)<0.000001 then setSaldo(j.after) elseif math.abs(current-j.after)>=0.000001 then return false,'Saldo cambiado durante recuperacion; revisa cloud_pending.json' end
+        j.stage=newStage;save(j);return true
+    end
+    local function resume(j)
+        if j.stage=='debit' then local ok,e=apply(j,'sent');if not ok then return false,e end end
+        if j.stage=='refund' or j.stage=='credit' then local ok,e=apply(j,'complete');if not ok then return false,e end end
+        if j.stage=='complete' then local ok,msg=j.resultOk,j.resultMessage;clear();return ok,msg end
+        if j.stage~='sent' then return false,'Estado pendiente desconocido' end
+        local r,e=rpc(j.server,j.message,8);if not r then return false,e..' | Operacion pendiente: reintentar en Studio (sin cobrar otra vez)' end
+        local success=r.ok==true;local amount=0
+        if j.message.action=='CLAIM' and success then
+            if type(r.credit)~='number' or r.credit<0 or r.credit%1~=0 or r.credit>1000000000000 then return false,'Credito no valido; operacion pendiente' end;amount=r.credit/100
+        elseif not success then amount=j.fee/100 end
+        j.resultOk=success;j.resultMessage=success and (j.message.action=='CLAIM' and ('Cobrado: '..string.format('%.2f',amount)..' monedas') or (j.message.action=='BUY' and 'Compra confirmada' or 'Publicado: '..j.message.name)) or tostring(r.error or 'Operacion rechazada')
+        if amount>0 then j.before=getSaldo();j.after=j.before+amount;j.stage=success and 'credit' or 'refund';save(j);local ok,why=apply(j,'complete');if not ok then return false,why end else j.stage='complete';save(j) end
+        pcall(write_log,'Cloud: '..j.resultMessage,'TRANSACTION');clear();return success,j.resultMessage
+    end
+    local function resumePending() local j=pending();if not j then return false,'No hay operaciones pendientes' end;return resume(j) end
+    local function transact(id,m,fee)
+        local j=pending();if j then
+            if j.server==id and j.message.action==m.action and j.message.name==m.name then return resume(j) end
+            return false,'Resuelve la operacion pendiente en World Studio'
+        end
+        if type(fee)~='number' or fee%1~=0 or fee<0 or fee>100000000 then return false,'Precio invalido' end
+        if not rednet.isOpen() then return false,'Sin modem' end
+        local before=getSaldo();if before<fee/100 then return false,'Saldo insuficiente' end
+        m.rid=rid();m.paid=fee;j={server=id,message=m,fee=fee,before=before,after=before-fee/100,stage='debit'};save(j);return resume(j)
+    end
+    local function purchase(id,name,expected)
+        local j=pending();if j then if j.server==id and j.message.action=='BUY' and j.message.name==name then return resume(j) else return false,'Resuelve la operacion pendiente en Studio' end end
+        local ok,q=C.quote(id,'app',name,true);if not ok then return false,q end
+        if q.fee>expected then return false,'El precio ha cambiado: refresca World Store' end
+        if q.owned then return true,'Compra anterior recuperada' end
+        return transact(id,{action='BUY',name=name},q.fee)
+    end
+    local busy=false
+    local function locked(fn,...)
+        if busy then return false,'Otra operacion de cartera en curso' end
+        busy=true;local ok,a,b=pcall(fn,...);busy=false;if not ok then return false,tostring(a) end;return a,b
+    end
+    function C.resume() return locked(resumePending) end
+    function C.transact(...) return locked(transact,...) end
+    function C.purchase(...) return locked(purchase,...) end
+    function C.localDomain()
+        if HOST_STATE.web_enabled then local s=readFile('/www/domain.txt');return s and s:match('^%s*(.-)%s*$') end
+    end
+    function C.localPublish(m)
+        if m.kind=='web' then
+            if not C.domain(m.name) then return false,'Dominio no valido' end
+            local ok,e=C.checkDomain(m.name,os.getComputerID());if not ok then return false,e end
+            local temp='/www.studio-new';local backup='/www.studio-backup-'..os.epoch('utc')
+            if fs.exists(temp) then return false,'Existe /www.studio-new; revisa archivos' end
+            local moved=false;local good,err=pcall(function()
+                fs.makeDir(temp);for r,s in pairs(m.files) do local p=temp..r..'.txt';fs.makeDir(fs.getDir(p));local f=assert(fs.open(p,'w'));f.write(s);f.close() end
+                local f=assert(fs.open(temp..'/domain.txt','w'));f.write(m.name);f.close()
+                if fs.exists('/www') then fs.move('/www',backup);moved=true end;fs.move(temp,'/www')
+            end)
+            if not good then if moved and not fs.exists('/www') then pcall(fs.move,backup,'/www') end;if fs.exists(temp) then pcall(fs.delete,temp) end;return false,tostring(err) end
+            HOST_STATE.web_enabled=true;save_hosting_state({web=true,appstore=HOST_STATE.appstore_enabled});return true,'Online: world://'..m.name..(moved and ' | copia anterior guardada' or '')
+        else
+            if not C.appName(m.name) then return false,'Nombre invalido' end
+            local dir='/world_data/studio_apps';fs.makeDir(dir);local p=dir..'/'..m.name..'.lua';put(p,m.source)
+            local apps=load_appstore_apps();local entry={name=m.name,description=m.description,version=m.version,price=m.price/100,source_type='file',source_value=p,pastebin=''};local replaced=false
+            for i,a in ipairs(apps) do if a.name==m.name then apps[i]=entry;replaced=true;break end end;if not replaced then apps[#apps+1]=entry end
+            save_appstore_apps(apps);HOST_STATE.appstore_cfg=load_appstore_cfg();HOST_STATE.appstore_enabled=true;save_hosting_state({web=HOST_STATE.web_enabled,appstore=true});return true,'App publicada en World Store local'
+        end
+    end
+    return C
+end)()
+
 local appstore_service = {}
 function appstore_service.validName(name)
     return type(name)=="string" and #name>0 and #name<=100 and not name:find("[/\\|%c]")
@@ -3071,7 +3195,7 @@ function appstore_service.normalize(app,id,label)
     if pid=="" and source=="pastebin" and type(app.source_value)=="string" then pid=app.source_value end
     if not pid:match("^[%w]+$") or #pid>64 then pid="" end
     if source=="pastebin" and pid=="" then return end
-    return {server=id,label=safe(label,50),name=app.name,pastebin=pid,description=safe(app.description,240),version=safe(app.version,32),price=price,source_type=source}
+    return {server=id,label=safe(label,50),name=app.name,pastebin=pid,description=safe(app.description,240),version=safe(app.version,32),price=price,source_type=source,cloud=app.cloud==true,owner=app.owner}
 end
 local function appstore_fetch_list(timeout)
     local results,seen={},{}
@@ -3125,7 +3249,7 @@ function appstore_service.install(raw,stage)
     local nextRegistry={}; for k,v in pairs(registry) do nextRegistry[k]=v end
     local ok,err=pcall(function()
         assert(not fs.isDir(dest) and not fs.isReadOnly(dest),"Destino no valido o de solo lectura")
-        assert(price==0 or (rednet.isOpen() and e.server~=os.getComputerID() and getSaldo()>=price),"Saldo insuficiente o servidor no disponible")
+        assert(e.cloud or price==0 or (rednet.isOpen() and e.server~=os.getComputerID() and getSaldo()>=price),"Saldo insuficiente o servidor no disponible")
         -- Recover an interrupted replacement before using the staging area.
         if fs.exists(backup) then
             local path="/world_data/appstore.backup.path"
@@ -3135,6 +3259,7 @@ function appstore_service.install(raw,stage)
         end
         if fs.exists(temp) then fs.delete(temp) end
         stage("download")
+        if e.cloud then local paid,why=cloud_service.purchase(e.server,e.name,math.floor(price*100+0.5));assert(paid,why) end
         if e.source_type=="file" then
             assert(rednet.isOpen() and rednet.send(e.server,{action="GET_FILE",name=e.name},"WORLDOS_APPSTORE"),"Servidor no disponible")
             local timer=os.startTimer(5)
@@ -3165,7 +3290,7 @@ function appstore_service.install(raw,stage)
         fs.move(temp,dest); installed=true
         nextRegistry[e.name]={version=e.version,server=e.server,price=previous and previous.price or e.price,pastebin=e.source_type=="pastebin" and e.pastebin or ""}
         registered=true; save_apps_registry(nextRegistry)
-        if price>0 then
+        if price>0 and not e.cloud then
             assert(subSaldo(price),"Saldo insuficiente"); charged=true
             assert(rednet.send(e.server,{monto=price},"WORLDOS_BIZUM"),"No se pudo enviar el pago")
         end
@@ -3476,44 +3601,47 @@ local function app_appstore_client()
 end
 
 -- APP: DEVSTUDIO (CREAR APPS Y PUBLICAR)
-local function app_devstudio()
-    local function ask_ai_for_dev(prompt)
-        if not is_ai_allowed() then
-            return nil, "Tu dispositivo no tiene los recursos suficientes para abrir este archivo"
+local function ask_ai_for_dev(prompt)
+    if not is_ai_allowed() then
+        return nil, "Tu dispositivo no tiene los recursos suficientes para abrir este archivo"
+    end
+    if capability.mode == "media" then
+        local credits = load_ai_credits() or 0
+        if credits <= 0 then
+            return nil, "Créditos de IA agotados."
         end
-        if capability.mode == "media" then
-            local credits = load_ai_credits() or 0
-            if credits <= 0 then
-                return nil, "Créditos de IA agotados."
-            end
-            local cost = math.max(1, math.ceil(#tostring(prompt) / 200))
-            if credits < cost then
-                return nil, "Créditos insuficientes para esta solicitud."
-            end
-            save_ai_credits(credits - cost)
+        local cost = math.max(1, math.ceil(#tostring(prompt) / 200))
+        if credits < cost then
+            return nil, "Créditos insuficientes para esta solicitud."
         end
-        local server_id = ensure_ai_server()
-        if not server_id then
-            return nil, "No se encontró servidor AI disponible."
-        end
-        rednet.send(server_id, {action = "ASK", messages = {
-            {role = "system", content = "Eres WorldAI, experto en CC:Tweaked y WorldWeb."},
-            {role = "user", content = prompt}
-        }, hw = load_hardware_config()}, "WORLDOS_AI")
-        local timer = os.startTimer(8)
-        while true do
-            local ev = {os.pullEvent()}
-            if ev[1] == "timer" and ev[2] == timer then
-                return nil, "Tiempo de espera agotado."
-            elseif ev[1] == "rednet_message" and ev[4] == "WORLDOS_AI" and ev[2] == server_id then
-                local msg = ev[3]
-                if type(msg) == "table" then
-                    if msg.reply then return msg.reply, nil end
-                    return nil, msg.error or "Error de IA"
-                end
+        save_ai_credits(credits - cost)
+    end
+    local server_id = ensure_ai_server()
+    if not server_id then
+        return nil, "No se encontró servidor AI disponible."
+    end
+    local rid = tostring(os.getComputerID())..":"..tostring(os.epoch("utc"))..":"..tostring(math.random(1,999999))
+    rednet.send(server_id, {action = "ASK", request_id = rid, messages = {
+        {role = "system", content = "Eres WorldAI, experto en CC:Tweaked y WorldWeb."},
+        {role = "user", content = prompt}
+    }, hw = load_hardware_config()}, "WORLDOS_AI")
+    local timer = os.startTimer(90)
+    while true do
+        local ev = {os.pullEvent()}
+        if ev[1] == "timer" and ev[2] == timer then
+            return nil, "Tiempo de espera agotado."
+        elseif ev[1] == "rednet_message" and ev[4] == "WORLDOS_AI" and ev[2] == server_id then
+            local msg = ev[3]
+            if type(msg) == "table" and (msg.request_id == rid or msg.request_id == nil) then
+                os.cancelTimer(timer)
+                if type(msg.reply) == "string" then return msg.reply, nil end
+                return nil, msg.error or "Error de IA"
             end
         end
     end
+end
+
+local function app_devstudio()
 
     while true do
         cls()
@@ -4573,6 +4701,7 @@ return function(items, getExtras, allowed, blocked, balance, version, svc)
             if full and full~=w then full=nil end
             local wasHidden=w.hidden
             if active and active~=w and active.kind=='web' then active.ctrl=false;active.edit=nil end
+            if active and active~=w and active.kind=='studio' then active.ctrl=false;active.shift=false end
             if active and active~=w and (active.kind=='bank' or active.kind=='store') then active.confirm=nil end
             if active~=w and form and form.owner and form.owner~=w then form=nil end
             remove(w); windows[#windows+1]=w; w.hidden=false; active=w; if w.kind=='app' then app=w end; dirty=true
@@ -4644,7 +4773,7 @@ return function(items, getExtras, allowed, blocked, balance, version, svc)
         end
         local function fullScreen(w)
             if full then full=nil; dirty=true; return end
-            if w and (w.kind=='app' or w.kind=='files' or w.kind=='guard' or w.kind=='bank' or w.kind=='store' or w.kind=='web') then full=w; focus(w); pm.motion.finish(w); dirty=true end
+            if w and (w.kind=='app' or w.kind=='files' or w.kind=='guard' or w.kind=='bank' or w.kind=='store' or w.kind=='web' or w.kind=='studio') then full=w; focus(w); pm.motion.finish(w); dirty=true end
         end
         local function allItems()
             local t={}
@@ -6748,7 +6877,7 @@ pm.web=(function()
     end
     local function get(j,id)
         j.id=id;j.phase='get';j.sentLegacy=false;j.fallbackAt=now()+1.1;j.deadline=now()+5
-        send(id,{action='GET',token=j.token,path=j.address.path},web.protocol)
+        send(id,{action='GET',token=j.token,path=j.address.path,domain=not j.address.id and j.address.host or nil},web.protocol)
     end
     local function addSite(j,id,msg)
         if type(id)~='number' or id<0 or id%1~=0 or type(msg)~='table' then return end
@@ -6757,9 +6886,10 @@ pm.web=(function()
         local content=type(msg.content)=='string' and msg.content:sub(1,4096) or ''
         local q=j.query:lower();local hay=(title..' '..domain..' '..content..' '..tostring(id)):lower()
         if q~='' and not hay:find(q,1,true) then return end
-        if not j.sites[id] and j.count>=40 then return end
-        if not j.sites[id] then j.count=j.count+1 end
-        j.sites[id]={id=id,title=title,url=url,description=safe(msg.description or '',120)}
+        local key=url
+        if not j.sites[key] and j.count>=40 then return end
+        if not j.sites[key] then j.count=j.count+1 end
+        j.sites[key]={id=id,title=title,url=url,description=safe(msg.description or '',120)}
     end
     local function make(owner,kind,value)
         local count,own=0,0;for _,j in pairs(jobs) do count=count+1;if j.owner==owner then own=own+1 end end
@@ -6771,6 +6901,7 @@ pm.web=(function()
         if not online() then finish(j,false,'No hay modem disponible');return token end
         if kind=='search' then cast({action='SEARCH',token=token,query=j.query},web.protocol)
         elseif j.address.id then get(j,j.address.id)
+        elseif svc.cloud.localDomain()==j.address.host then get(j,os.getComputerID())
         else j.phase='dns';j.deadline=now()+4;j.fallbackAt=now()+0.9;cast({action='RESOLVE',token=token,domain=j.address.host},web.protocol) end
         return token
     end
@@ -7101,6 +7232,7 @@ end
             if item.meta~='App' and item.meta~='Acceso directo' then
                 if item.title=='Configuracion' then focus(settings); return end
                 if item.title=='WorldWeb' then nativeOpen('WorldWeb'); return end
+                if item.title=='World Studio' then nativeOpen('World Studio'); return end
                 if item.title=='Archivos' or item.title=='Antivirus' or item.title=='Procesos' or item.title=='WorldPay Banking' or item.title=='Tienda' then nativeOpen(item.title); return end
             end
             if pm.storeJob and pm.storeJob.path and item.path==pm.storeJob.path then status='App en actualizacion'; return end
@@ -7213,7 +7345,7 @@ end
         end
         local function icon(x,y,kind,title,size)
             size=size or 28
-            local col=({Tienda={23,126,205},Archivos={221,157,44},Configuracion={105,125,151},WorldWeb={19,151,167},WorldAI={113,87,203},DevStudio={67,92,145},['WorldPay Banking']={12,132,120}})[title] or (kind=='App' and {39,122,199} or {92,113,165})
+            local col=({Tienda={23,126,205},Archivos={221,157,44},Configuracion={105,125,151},WorldWeb={19,151,167},WorldAI={113,87,203},['World Studio']={67,92,145},DevStudio={67,92,145},['WorldPay Banking']={12,132,120}})[title] or (kind=='App' and {39,122,199} or {92,113,165})
             round(x,y,size,size,6,col)
             if title=='Archivos' then
                 round(x+5,y+9,size-10,size-14,3,{255,229,140}); rect(x+6,y+6,9,4,{255,229,140})
@@ -7438,6 +7570,7 @@ end
             return w.x,w.y+TITLE,w.w,w.h-TITLE
         end
         local function nativeHit(w,x,y)
+            if w.kind=='studio' and pm.studio.click(w,x,y) then return end
             local modal=(w.kind=='bank' or w.kind=='store') and ((form and form.owner==w) or w.confirm)
             if form and form.owner==w and not modal then return end
             for _,hit in ipairs((modal and w.modalHits or w.hits) or {}) do
@@ -7447,6 +7580,328 @@ end
         local function nativeForm(w,label,fn,value)
             form={owner=w,label=label,value=value or '',callback=fn,mask=false}; dirty=true
         end
+        -- World Studio: native editor. No remote code execution, no shell shortcuts.
+        pm.studio=(function()
+            local S={clip='',limit=262144,root='/projects'}
+            local templates={
+                {'Aplicacion WorldOS','Lua + WorldTorUI','main.lua',"local ui = require('WorldTorUI')\n-- Tu aplicacion\nprint('Hola, WorldOS')\nos.pullEvent('key')\n"},
+                {'Pagina WorldWeb','WorldWeb 2.0','index.txt','@title Mi web\n@theme light\n@accent #2875db\nhero Mi sitio | Bienvenido a WorldWeb\n\n# Inicio\nbutton Informacion | /info\n','info.txt','@title Informacion\n# Informacion\nbutton Inicio | /\n'},
+                {'Videojuego 3D','WorldGPU + WorldInput','main.lua',"local gpu = require('WorldGPU')\n-- Base de un juego nativo. Consulta el SDK WorldGPU.\nlocal id = gpu.createDisplay('gui',320,180)\nif not id then return end\n-- Dibuja tu escena aqui\ngpu.clear(id,20,30,45)\ngpu.updateDisplay(id)\nos.pullEvent('key')\ngpu.removeDisplay(id)\n"},
+                {'Servidor','Rednet','server.lua',"local modem = peripheral.find('modem')\nif not modem then error('Falta modem') end\nrednet.open(peripheral.getName(modem))\nwhile true do\n  local id,msg = rednet.receive('MI_JUEGO')\n  rednet.send(id,{ok=true},'MI_JUEGO')\nend\n"},
+                {'Navegador web','WorldWeb SDK','main.lua',"local web = require('WorldWeb')\nlocal page,err = web.fetch('world://example.com')\nif not page then print(err) return end\nlocal doc = web.parse(page.source)\nprint(doc.title)\nfor _,b in ipairs(doc.blocks) do print(b.text or '') end\n"},
+                {'Proyecto vacio','Lua','main.lua','-- Nuevo proyecto\n'}
+            }
+            local function name(s) return type(s)=='string' and #s>0 and #s<=64 and s:match('^[%w_%.%-]+$') and s~='.' and s~='..' end
+            local function valid(p)
+                if type(p)~='string' or #p>240 or not p:match('^/[%w_./%-]+$') then return false end
+                for part in p:gmatch('[^/]+') do if not name(part) then return false end end
+                return p=='/projects' or p=='/apps' or p=='/www' or p:match('^/projects/') or p:match('^/apps/') or p:match('^/www/')
+            end
+            local function split(s)
+                local a={};for l in (s..'\n'):gmatch('(.-)\n') do a[#a+1]=l end;return a
+            end
+            local function norm(s) return s:gsub('\r\n','\n'):gsub('\r','\n'):gsub('%z','') end
+            local function cur(w) return w.tabs[w.selected] end
+            local function set(w,msg) w.msg=tostring(msg);dirty=true end
+            local function listing(w)
+                w.files={};w.fo=0
+                if fs.exists(w.dir) and fs.isDir(w.dir) then for _,n in ipairs(fs.list(w.dir)) do if name(n) then w.files[#w.files+1]=n end end end
+                table.sort(w.files,function(a,b) local ad=fs.isDir(w.dir..'/'..a);local bd=fs.isDir(w.dir..'/'..b);if ad~=bd then return ad end;return a<b end)
+            end
+            local function write(p,s,overwrite)
+                assert(valid(p) and #s<=S.limit,'Ruta o tamano no valido')
+                assert(not fs.exists(p) or (overwrite and not fs.isDir(p)),'Archivo ya existe')
+                local tmp=p..'.studio-tmp';local bak=p..'.studio-bak'
+                assert(not fs.exists(tmp) and not fs.exists(bak),'Hay una copia temporal previa; revisa archivos')
+                local h=assert(fs.open(tmp,'w'),'No se pudo guardar');local ok,e=pcall(h.write,s);local closed,ce=pcall(h.close)
+                if not ok or not closed then pcall(fs.delete,tmp);error(tostring(e or ce),0) end
+                local moved=false;local success,err=pcall(function() if fs.exists(p) then fs.move(p,bak);moved=true end;fs.move(tmp,p) end)
+                if not success then if moved and not fs.exists(p) then pcall(fs.move,bak,p) end;pcall(fs.delete,tmp);error(err,0) end
+                if moved then pcall(fs.delete,bak) end
+            end
+            function S.init(w) w.tabs={};w.selected=0;w.dir=S.root;w.msg='Elige una plantilla o abre un archivo';w.home=true;pcall(fs.makeDir,S.root);listing(w) end
+            function S.open(w,p)
+                if not valid(p) or not fs.exists(p) or fs.isDir(p) or fs.getSize(p)>S.limit then return set(w,'Archivo no valido o mayor de 256 KiB') end
+                for i,t in ipairs(w.tabs) do if t.path==p then w.selected=i;w.home=false;return end end
+                if #w.tabs>=8 then return set(w,'Limite de 8 archivos abiertos') end
+                local h=fs.open(p,'r');if not h then return set(w,'No se pudo abrir') end;local s=h.readAll();h.close()
+                if not s or s:find('%z') then return set(w,'Archivo binario no admitido') end
+                s=norm(s);w.tabs[#w.tabs+1]={path=p,s=s,saved=s,pos=0,top=1,left=0,undo={}};w.selected=#w.tabs;w.home=false;set(w,'Archivo abierto')
+            end
+            function S.ask(w,label,value,fn) w.input={label=label,value=value or '',fn=fn};dirty=true end
+            function S.create(w,i)
+                local t=templates[i];S.ask(w,'Nombre del proyecto','',function(n)
+                    if not name(n) then return set(w,'Nombre no valido: letras, numeros, guiones') end
+                    local dir=S.root..'/'..n;if fs.exists(dir) then return set(w,'El proyecto ya existe') end
+                    local ok,e=pcall(function() fs.makeDir(dir);write(dir..'/'..t[3],t[4],false);if t[5] then write(dir..'/'..t[5],t[6],false) end end)
+                    if not ok then return set(w,e) end;w.dir=dir;listing(w);S.open(w,dir..'/'..t[3])
+                end)
+            end
+            local function selectRange(t) if t.anchor and t.anchor~=t.pos then return math.min(t.anchor,t.pos),math.max(t.anchor,t.pos) end;return t.pos,t.pos end
+            local function locate(t)
+                local pre=t.s:sub(1,t.pos);local _,n=pre:gsub('\n','');local last=pre:match('.*()\n') or 0;return n+1,t.pos-last
+            end
+            local function offset(t,r,c)
+                local a=split(t.s);r=clamp(r,1,#a);local p=0;for i=1,r-1 do p=p+#a[i]+1 end;return p+clamp(c,0,#a[r])
+            end
+            local function follow(t) local r,c=locate(t);t.top=math.max(1,math.min(t.top,r));t.top=math.max(t.top,r-(t.rows or 8)+1);t.left=math.max(0,math.min(t.left,c));t.left=math.max(t.left,c-(t.cols or 40)+1) end
+            function S.replace(w,value)
+                local t=cur(w);if not t then return end;value=norm(value);local a,b=selectRange(t)
+                if #t.s-b+a+#value>S.limit then return set(w,'Limite de 256 KiB por archivo') end
+                if a==b and value=='' then return end
+                t.undo[#t.undo+1]={s=t.s,pos=t.pos,anchor=t.anchor};if #t.undo>12 then table.remove(t.undo,1) end
+                t.s=t.s:sub(1,a)..value..t.s:sub(b+1);t.pos=a+#value;t.anchor=nil;follow(t);dirty=true
+            end
+            function S.save(w)
+                local t=cur(w);if not t then return end
+                local ok,e=pcall(write,t.path,t.s,true);if ok then t.saved=t.s;set(w,'Guardado: '..fs.getName(t.path)) else set(w,e) end
+            end
+            function S.undo(w) local t=cur(w);if not t then return end;local a=table.remove(t.undo);if a then t.s=a.s;t.pos=a.pos;t.anchor=a.anchor;follow(t);dirty=true end end
+            function S.copy(w,cut) local t=cur(w);if not t then return end;local a,b=selectRange(t);if a==b then return set(w,'Selecciona texto primero (Ctrl+A)') end;S.clip=t.s:sub(a+1,b);if cut then S.replace(w,'') end;set(w,'Portapapeles interno: '..#S.clip..' bytes') end
+            function S.check(w)
+                local t=cur(w);if not t then return end
+                if t.path:sub(-4)=='.lua' then local f,e=load(t.s,'@'..t.path,'t',{});set(w,f and 'Lua: sintaxis correcta' or e)
+                elseif t.path:sub(-4)=='.txt' then local ok,d=pcall(pm.web.parse,t.s);set(w,ok and ('WorldWeb: '..#d.blocks..' bloques') or d) else set(w,'Sin validador para esta extension') end
+            end
+            function S.closeTab(w,i) local t=w.tabs[i];if t.s~=t.saved then return set(w,'Guarda el archivo antes de cerrar') end;table.remove(w.tabs,i);w.selected=clamp(w.selected,1,math.max(1,#w.tabs));if #w.tabs==0 then w.selected=0;w.home=true end;dirty=true end
+            function S.key(w,e)
+                local k,ev=e[2],e[1];if ev=='key_up' then if k==keys.leftCtrl or k==keys.rightCtrl then w.ctrl=false elseif k==keys.leftShift or k==keys.rightShift then w.shift=false end;return end
+                if ev=='key' then if k==keys.leftCtrl or k==keys.rightCtrl then w.ctrl=true;return elseif k==keys.leftShift or k==keys.rightShift then w.shift=true;return end end
+                if w.input then local a=w.input
+                    if ev=='char' or ev=='paste' then a.value=(a.value..tostring(k):gsub('[\r\n]','')):sub(1,128)
+                    elseif ev=='key' and k==keys.enter then w.input=nil;a.fn(a.value)
+                    elseif ev=='key' and k==keys.backspace then a.value=a.value:sub(1,-2)
+                    elseif ev=='key' and k==keys.escape then w.input=nil end;dirty=true;return
+                end
+                if w.pub then if ev=='key' and k==keys.escape and not pm.studioJob then w.pub=nil;dirty=true end;return end
+                if w.aiReview then if ev=='key' and k==keys.escape then w.aiReview=false;dirty=true end;return end
+                if w.preview then if ev=='key' and k==keys.escape then w.preview=false;dirty=true end;return end
+                local t=cur(w);if w.home or not t then return end
+                if ev=='paste' then S.replace(w,tostring(k));return end
+                if ev=='char' then if not w.ctrl then S.replace(w,tostring(k)) end;return end
+                if ev~='key' then return end
+                if w.ctrl then
+                    if k==keys.a then t.anchor=0;t.pos=#t.s;follow(t)
+                    elseif k==keys.c then S.copy(w,false) elseif k==keys.x then S.copy(w,true)
+                    elseif k==keys.enter then S.replace(w,'\n')
+                    elseif k==keys.z then S.undo(w) end;dirty=true;return
+                end
+                local r,c=locate(t)
+                if k==keys.f2 then S.save(w) elseif k==keys.f3 then S.check(w) elseif k==keys.f4 then S.replace(w,S.clip)
+                elseif k==keys.enter then S.replace(w,'\n') elseif k==keys.tab then S.replace(w,'    ')
+                elseif k==keys.backspace then local a,b=selectRange(t);if a==b and a>0 then t.anchor=a-1 end;S.replace(w,'')
+                elseif k==keys.delete then local a,b=selectRange(t);if a==b and b<#t.s then t.anchor=b+1 end;S.replace(w,'')
+                elseif k==keys.left or k==keys.right or k==keys.up or k==keys.down or k==keys.home or k==keys['end'] or k==keys.pageUp or k==keys.pageDown then
+                    if w.shift then t.anchor=t.anchor or t.pos else t.anchor=nil end
+                    if k==keys.left then t.pos=math.max(0,t.pos-1) elseif k==keys.right then t.pos=math.min(#t.s,t.pos+1)
+                    elseif k==keys.home then t.pos=offset(t,r,0) elseif k==keys['end'] then t.pos=offset(t,r,S.limit)
+                    else local delta=({[keys.up]=-1,[keys.down]=1,[keys.pageUp]=-(t.rows or 8),[keys.pageDown]=t.rows or 8})[k];t.pos=offset(t,r+delta,c) end;follow(t)
+                end;dirty=true
+            end
+            -- Publishing workbench: all actions run in an event-driven coroutine.
+            function S.job(w,label,fn,done)
+                if pm.studioJob then return set(w,'Hay una operacion en curso') end
+                pm.studioJob={owner=w,co=coroutine.create(fn),done=done,label=label};set(w,label)
+            end
+            function S.pump(e)
+                local j=pm.studioJob;if not j or e[1]=='terminate' or (j.started and j.filter and j.filter~=e[1]) then return end
+                local ok,a,b;if j.started then ok,a,b=coroutine.resume(j.co,table.unpack(e)) else j.started=true;ok,a,b=coroutine.resume(j.co) end
+                if not ok or coroutine.status(j.co)=='dead' then pm.studioJob=nil;local w=j.owner;set(w,ok and (type(b)=='string' and b or j.label..' terminado') or a);if j.done then j.done(ok and a==true,ok and b or a) end
+                else j.filter=a end
+            end
+            local function project(w)
+                local t=cur(w);if not t then return nil,'Abre un archivo del proyecto' end
+                local path=t.path;local root=path:match('^(/projects/[^/]+)') or (path:match('^/www/') and '/www')
+                if path:match('%.txt$') or path:match('%.html$') then
+                    if not root then return nil,'La web debe estar en /projects o /www' end
+                    for _,a in ipairs(w.tabs) do if a.path:sub(1,#root+1)==root..'/' and a.s~=a.saved then return nil,'Guarda todos los archivos de la web' end end
+                    local files,n,bytes={},0,0
+                    local function walk(dir,depth)
+                        assert(depth<=6,'Demasiados niveles de carpetas')
+                        for _,f in ipairs(fs.list(dir)) do local p=dir..'/'..f;if name(f) then
+                            if fs.isDir(p) then walk(p,depth+1)
+                            elseif p:match('%.txt$') or p:match('%.html$') then
+                                local route=p:sub(#root+1):gsub('%.txt$',''):gsub('%.html$','');if route~='/domain' then
+                                    assert(not files[route],'Ruta duplicada: '..route);assert(#route<=120 and fs.getSize(p)<=65536,'Pagina demasiado grande');local h=assert(fs.open(p,'r'));local source=h.readAll();h.close();n=n+1;bytes=bytes+#source;assert(n<=32 and bytes<=131072,'Maximo 32 paginas / 128 KiB');files[route]=source
+                                end
+                            end
+                        end end
+                    end
+                    local ok,e=pcall(walk,root,0);if not ok then return nil,e end;if not files['/index'] then return nil,'Falta index.txt en la raiz del proyecto' end
+                    return {kind='web',files=files,count=n,bytes=bytes,name=''}
+                end
+                if not path:match('%.lua$') then return nil,'Selecciona un archivo Lua o una pagina WorldWeb' end
+                if #t.s>131072 then return nil,'Limite cloud: 128 KiB por app' end
+                local f,e=load(t.s,'@studio','t',{});if not f then return nil,e end
+                return {kind='app',source=t.s,name=fs.getName(path):gsub('%.lua$',''),description='',version='1.0.0',price=0,count=1,bytes=#t.s}
+            end
+            function S.publish(w)
+                if pm.studioJob then return set(w,'Espera la operacion actual') end
+                if w.aiReview then return set(w,'Aplica o descarta la propuesta primero') end
+                local m,e=project(w);if not m then return set(w,e) end
+                local feature=m.kind=='web' and 'web_host' or 'cloud_appstore';local ok,why=allowed(feature);if not ok then return set(w,why or 'Publicacion no disponible') end
+                w.pub={m=m,step='where',msg='Elige donde se alojara el proyecto'};w.home=false;dirty=true
+            end
+            function S.details(w,mode)
+                local p=w.pub;p.mode=mode;p.step='details';p.msg='Completa los datos de publicacion';dirty=true
+            end
+            function S.metadata(w,k)
+                local p=w.pub;local m=p.m;local labels={name=m.kind=='web' and 'Dominio (ej. example.com)' or 'Titulo de la app',description='Descripcion',version='Version',price='Precio de venta (monedas)'}
+                S.ask(w,labels[k],k=='price' and tostring(m.price/100) or m[k],function(v)
+                    if k=='name' then if m.kind=='web' then v=v:lower();if not svc.cloud.domain(v) then return set(w,'Dominio invalido') end elseif not svc.cloud.appName(v) then return set(w,'Titulo invalido') end
+                    elseif k=='price' then local n=tonumber(v);if not n or n~=n or n<0 or n>1000000 then return set(w,'Precio invalido') end;v=math.floor(n*100+0.5) end
+                    m[k]=v;p.msg='Datos guardados';dirty=true
+                end)
+            end
+            function S.next(w)
+                local p=w.pub;local m=p.m
+                if m.kind=='web' and not svc.cloud.domain(m.name) or m.kind=='app' and not svc.cloud.appName(m.name) then return set(w,'Completa el dominio o titulo') end
+                if p.mode=='local' then p.step='confirm';p.fee=0;p.msg=m.kind=='web' and 'Se guarda una copia de /www anterior' or 'La app se alojara en este PC';return end
+                p.step='tier';p.msg='Elige el plan de alojamiento'
+            end
+            function S.findHosts(w,tier)
+                local p=w.pub;p.m.tier=tier;p.step='hosts';p.hosts={};p.msg='Buscando WorldServer...'
+                S.job(w,'Buscando servidores',function() return svc.cloud.discover(p.m.kind,tier) end,function(ok,r) if w.pub~=p then return end;p.hosts=ok and r or {};p.msg=ok and (#r>0 and 'Selecciona un servidor' or 'No hay servidores de este tipo') or tostring(r) end)
+            end
+            function S.pick(w,h)
+                local p=w.pub;p.server=h.id;p.msg='Consultando precio y dominio...'
+                S.job(w,'Comprobando disponibilidad',function()
+                    if p.m.kind=='web' then local ok,e=svc.cloud.checkDomain(p.m.name,h.id);if not ok then return false,e end end
+                    return svc.cloud.quote(h.id,p.m.kind,p.m.name,false)
+                end,function(ok,r) if w.pub~=p then return end;if ok then p.fee=r.fee;p.step='confirm';p.msg=r.update and 'Actualizacion del alojamiento: sin nuevo cobro' or 'Revisa el coste antes de confirmar' else p.msg=tostring(r) end end)
+            end
+            function S.confirm(w)
+                local p=w.pub;local m=p.m
+                S.job(w,'Publicando proyecto',function()
+                    if p.mode=='local' then return svc.cloud.localPublish(m) end
+                    m.action='PUBLISH';return svc.cloud.transact(p.server,m,p.fee)
+                end,function(ok,r) if w.pub~=p then return end;p.step='result';p.msg=tostring(r);p.success=ok end)
+            end
+            function S.claim(w)
+                S.ask(w,'ID del WorldServer de apps','',function(v) local id=tonumber(v);if not id or id<0 or id%1~=0 then return set(w,'ID invalido') end
+                    S.job(w,'Cobrando ventas',function() return svc.cloud.transact(id,{action='CLAIM'},0) end)
+                end)
+            end
+            function S.ai(w)
+                local t=cur(w);if not t then return set(w,'Abre un archivo primero') end
+                S.ask(w,'WorldAI: que quieres crear o mejorar?','',function(goal)
+                    if goal=='' then return end;local original=t.s;local path=t.path
+                    S.job(w,'WorldAI: generando codigo',function()
+                        local answer,e=svc.studioAI('Devuelve solamente el codigo completo, sin markdown. Archivo '..path..'. Objetivo: '..goal..'\nCodigo actual:\n'..original)
+                        return answer~=nil,answer or e
+                    end,function(ok,r) if ok and type(r)=='string' then w.aiDraft={tab=t,original=original,source=r:gsub('^```[%w]*%s*\n',''):gsub('\n```%s*$','')};w.aiReview=true;w.aiScroll=0;set(w,'WorldAI: propuesta preparada; revisala antes de aplicar') else set(w,r) end end)
+                end)
+            end
+            function S.drawPublish(w,x,y,ww,hh)
+                local p=w.pub;local m=p.m;local dark={18,24,35};local panel={31,42,58};local blue={39,111,205};local white={229,237,247};local muted={151,172,196};local green={43,128,100}
+                w.hits={};rect(x,y,ww,hh,dark)
+                local function l(s,a,b,max,size,c) text(short(tostring(s),math.max(1,math.floor(max/((size or 12)*.62)))),a,b,size or 12,c or white) end
+                local function btn(s,a,b,c,fn,col) round(a,b,c,24,4,col or panel);l(s,a+7,b+6,c-13,11);if not w.input and not pm.studioJob then w.hits[#w.hits+1]={x=a,y=b,w=c,h=24,fn=fn} end end
+                l('PUBLICAR / '..(m.kind=='web' and 'WORLDWEB' or 'WORLD STORE'),x+12,y+9,ww-25,12,muted);l('Publicacion del proyecto',x+12,y+26,ww-24,20)
+                local a=x+12;local b=y+56;local width=ww-24;local half=math.floor((width-8)/2)
+                if p.step=='where' then
+                    l(m.count..' archivo(s) | '..math.ceil(m.bytes/1024)..' KiB',a,b,width,12,muted)
+                    btn('Este dispositivo',a,b+28,half,function() S.details(w,'local') end,green);btn('WorldServer Cloud',a+half+8,b+28,half,function() S.details(w,'cloud') end,blue)
+                    l('Local: gratis, PC encendido.',a,b+58,half,10,muted);l('Nube: servidor independiente.',a+half+8,b+58,half,10,muted)
+                elseif p.step=='details' then
+                    btn((m.kind=='web' and 'Dominio: ' or 'Titulo: ')..(m.name~='' and m.name or 'sin configurar'),a,b,width,function() S.metadata(w,'name') end)
+                    if m.kind=='app' then btn('Descripcion: '..m.description,a,b+29,width,function() S.metadata(w,'description') end);btn('Version: '..m.version,a,b+58,half,function() S.metadata(w,'version') end);btn('Precio: '..string.format('%.2f',m.price/100),a+half+8,b+58,half,function() S.metadata(w,'price') end) end
+                    btn('Continuar',a,b+(m.kind=='web' and 35 or 90),width,function() S.next(w) end,blue)
+                elseif p.step=='tier' then
+                    local base=m.kind=='web' and 23 or 0
+                    btn('Gratis | '..base..' monedas',a,b,width,function() S.findHosts(w,'free') end,green)
+                    btn('Pago unico | '..(base+25)..' monedas',a,b+32,width,function() S.findHosts(w,'paid') end,blue)
+                    l(m.kind=='web' and 'Dominio: 23 | Hosting de pago: +25' or 'Comision del servidor: 10% por venta',a,b+65,width,11,muted)
+                elseif p.step=='hosts' then
+                    local list=p.hosts or {};p.offset=math.max(0,math.min(p.offset or 0,math.max(0,#list-3)))
+                    for i=1,3 do local h=list[p.offset+i];if h then btn('#'..h.id..' '..h.label..' | '..h.used..'/4',a,b+(i-1)*29,width,function() S.pick(w,h) end) end end
+                    if #list>3 then btn('<',a,b+90,40,function() p.offset=math.max(0,p.offset-3) end);btn('>',a+44,b+90,40,function() p.offset=math.min(#list-3,p.offset+3) end) end
+                    btn('Actualizar',a+width-100,b+90,100,function() S.findHosts(w,m.tier) end)
+                elseif p.step=='confirm' then
+                    l(m.name,a,b,width,17);l(p.mode=='local' and 'Este ordenador' or ('WorldServer #'..p.server..' / '..m.tier),a,b+23,width,12,muted)
+                    l('Total: '..string.format('%.2f',p.fee/100)..' | Saldo: '..string.format('%.2f',balance()),a,b+45,width,13)
+                    if m.kind=='web' and p.mode=='cloud' and p.fee>0 then l('Dominio 23 + hosting '..(m.tier=='paid' and '25' or '0'),a,b+65,width,11,muted) end
+                    if m.kind=='app' and p.mode=='cloud' then l('Cada venta: 90% autor, 10% servidor',a,b+65,width,11,muted) end
+                    btn('Confirmar publicacion',a,b+88,width,function() S.confirm(w) end,blue)
+                elseif p.step=='result' then
+                    l(p.success and 'PROYECTO PUBLICADO' or 'PUBLICACION NO CONFIRMADA',a,b,width,15,p.success and {119,220,169} or {240,170,125});l(p.msg,a,b+25,width,11,muted)
+                    if p.success and m.kind=='web' then l('world://'..m.name,a,b+48,width,13) end
+                    btn('Volver al editor',a,b+76,width,function() w.pub=nil end,blue)
+                end
+                l(pm.studioJob and pm.studioJob.label or p.msg,a,y+hh-43,width,10,muted)
+                btn('Cancelar / Volver',a,y+hh-29,132,function() w.pub=nil end)
+                btn('Reintentar pendiente',a+140,y+hh-29,150,function() S.job(w,'Recuperando operacion',svc.cloud.resume,function(ok,r) p.step='result';p.msg=tostring(r);p.success=ok end) end)
+            end
+
+            function S.draw(w)
+                local x,y,ww,hh=nativeBounds(w);w.hits={}
+                local bg={23,28,38};local panel={32,39,52};local bar={41,50,65};local fg={221,232,245};local muted={140,157,181};local blue={45,110,195};local green={111,214,162}
+                local function label(s,a,b,max,size,col,bold) local n=math.max(4,math.floor(max/((size or 11)*0.66)));text(short(s,n),a,b,size or 11,col or fg,bold) end
+                local function hit(a,b,c,d,fn) if not w.input then w.hits[#w.hits+1]={x=a,y=b,w=c,h=d,fn=fn} end end
+                local function btn(s,a,b,c,fn,col) round(a,b,c,22,4,col or bar);label(s,a+5,b+5,c-9,11,fg,true);hit(a,b,c,22,fn) end
+                if w.pub then S.drawPublish(w,x,y,ww,hh) else
+                rect(x,y,ww,hh,bg);rect(x,y,ww,28,bar)
+                local actions={{'Nuevo',function() w.home=true;w.preview=false end},{'Abrir',function() S.ask(w,'Ruta /apps, /www o /projects',w.dir..'/',function(p) if valid(p) and fs.isDir(p) then w.dir=p:gsub('/+$','');listing(w) else S.open(w,p) end end) end},{'Guardar',function() S.save(w) end},{'Vista',function() if cur(w) then w.preview=not w.preview;w.home=false;w.previewScroll=0 end end},{'WorldAI',function() if w.aiDraft then w.aiReview=true;w.home=false else S.ai(w) end end},{'Publicar',function() S.publish(w) end}}
+                local bx=x+5;local unit=math.floor((ww-10)/#actions);for i,a in ipairs(actions) do btn(a[1],bx,y+3,unit-3,a[2],i==#actions and blue or bar);bx=bx+unit end
+                local side=math.min(145,math.floor(ww*.26));local ex=x+side;local ew=ww-side;local ey=y+55;local bottom=y+hh-20
+                rect(x,y+28,side,hh-48,panel);label('WORKSPACE',x+8,y+35,side-12,11,muted,true)
+                btn('..',x+5,y+51,25,function() local p=fs.getDir(w.dir);p='/'..p:gsub('^/+','');if valid(p) then w.dir=p;listing(w) end end)
+                btn('+ archivo',x+33,y+51,side-38,function() S.ask(w,'Nombre de archivo','',function(n) if not name(n) then return set(w,'Nombre invalido') end;local p=w.dir..'/'..n;local ok,e=pcall(write,p,'',false);if ok then listing(w);S.open(w,p) else set(w,e) end end) end)
+                btn('+ carpeta',x+5,y+77,side-10,function() S.ask(w,'Nombre de carpeta','',function(n) if not name(n) then return set(w,'Nombre invalido') end;local p=w.dir..'/'..n;if fs.exists(p) then return set(w,'Ya existe') end;local ok,e=pcall(fs.makeDir,p);if ok then listing(w);set(w,'Carpeta creada') else set(w,e) end end) end)
+                label(w.dir,x+6,y+103,side-12,10,muted)
+                local per=math.max(1,math.floor((hh-191)/17));w.fileRows=per;w.fo=clamp(w.fo,0,math.max(0,#w.files-per))
+                for i=1,per do local n=w.files[w.fo+i];if n then local p=w.dir..'/'..n;local yy=y+119+(i-1)*17;label((fs.isDir(p) and '> ' or '  ')..n,x+6,yy,side-10,11,fg);hit(x,yy-2,side,17,function() if fs.isDir(p) then w.dir=p;listing(w) else S.open(w,p) end end) end end
+                btn('Cobrar ventas',x+5,bottom-48,side-10,function() S.claim(w) end)
+                btn('Recuperar pago',x+5,bottom-24,side-10,function() S.job(w,'Recuperando operacion',svc.cloud.resume) end)
+                if w.home then
+                    label('Nuevo proyecto',ex+14,ey,ew-25,20,fg,true);label('Elige una plantilla para empezar',ex+14,ey+27,ew-25,11,muted)
+                    local tw=math.floor((ew-30)/2);local th=math.max(34,math.min(50,math.floor((bottom-ey-48)/3)-5))
+                    for i,t in ipairs(templates) do local xx=ex+10+((i-1)%2)*(tw+8);local yy=ey+44+math.floor((i-1)/2)*(th+5);round(xx,yy,tw,th,5,panel);label(t[1],xx+7,yy+6,tw-12,12,fg,true);label(t[2],xx+7,yy+22,tw-12,10,muted);hit(xx,yy,tw,th,function() S.create(w,i) end) end
+                    if cur(w) then btn('Volver al editor',ex+10,y+30,125,function() w.home=false end) end
+                elseif w.aiReview and w.aiDraft then
+                    local d=w.aiDraft;label('WORLD AI | PROPUESTA',ex+8,y+34,ew-16,13,muted,true)
+                    btn('Aplicar',ex+8,y+54,72,function()
+                        if d.tab.s~=d.original then return set(w,'El archivo original ha cambiado; genera otra propuesta') end
+                        for i,t in ipairs(w.tabs) do if t==d.tab then w.selected=i;t.anchor=0;t.pos=#t.s;S.replace(w,d.source);w.aiReview=false;w.aiDraft=nil;set(w,'Propuesta aplicada, guarda para publicar');return end end
+                        set(w,'El archivo ya no esta abierto')
+                    end,blue)
+                    btn('Descartar',ex+84,y+54,86,function() w.aiReview=false;w.aiDraft=nil end)
+                    local lines=split(d.source);local nr=math.max(1,math.floor((bottom-y-86)/15));w.aiScroll=clamp(w.aiScroll or 0,0,math.max(0,#lines-nr))
+                    for i=1,nr do local line=lines[i+w.aiScroll];if line then label(tostring(i+w.aiScroll)..'  '..line,ex+8,y+83+(i-1)*15,ew-15,11,fg) end end
+                elseif w.preview and cur(w) then
+                    local t=cur(w);label('VISTA PREVIA  |  '..fs.getName(t.path),ex+8,y+34,ew-16,12,muted,true)
+                    if t.path:match('%.txt$') or t.path:match('%.html$') then
+                        if #t.s>65536 then label('Vista previa: maximo 64 KiB por pagina',ex+8,ey+8,ew-16,12,fg);return end
+                        local doc=pm.web.parse(t.s);local function rgb(v,fallback) if type(v)=='number' then return {math.floor(v/65536)%256,math.floor(v/256)%256,v%256} end;return fallback end;local rows,total=pm.web.layout(doc,ew-24);local py=y+55;local available=bottom-py;w.previewScroll=clamp(w.previewScroll or 0,0,math.max(0,total-available));rect(ex,py,ew,available,rgb(doc.background,doc.theme=='dark' and bg or {246,248,252}))
+                        for _,r in ipairs(rows) do local yy=py+r.y-w.previewScroll;local b=r.block;if yy>=py and yy+r.h<=bottom then
+                            local color=rgb(b.color,rgb(doc.foreground,doc.theme=='dark' and fg or {28,40,58}));local px=ex+12
+                            if b.kind=='hero' or b.kind=='card' or b.kind=='button' then round(px,yy,ew-24,r.h,5,b.kind=='hero' and rgb(doc.accent,blue) or panel);color=fg end
+                            for i,line in ipairs(r.lines) do label(line,px+r.pad,yy+r.pad+(i-1)*(r.size+4),ew-34,r.size,color,b.kind=='hero' or b.kind=='h1' or b.kind=='h2') end
+                            for i,line in ipairs(r.detail) do label(line,px+r.pad,yy+r.pad+#r.lines*(r.size+4)+i*17-12,ew-34,11,muted) end
+                        end end
+                    else local f,e=load(t.s,'@studio-preview','t',{});label(f and 'Lua: sintaxis correcta. No se ejecuta en vista previa.' or tostring(e),ex+10,ey+8,ew-20,12,fg) end
+                else
+                    rect(ex,y+28,ew,27,panel);local tw=math.min(145,math.floor(ew/math.max(1,#w.tabs)))
+                    for i,t in ipairs(w.tabs) do local xx=ex+(i-1)*tw;rect(xx,y+28,tw-1,26,i==w.selected and bg or bar);label(fs.getName(t.path)..(t.s~=t.saved and '*' or ''),xx+4,y+35,tw-20,10,fg);label('x',xx+tw-13,y+35,12,10,muted);hit(xx,y+28,tw-16,26,function() w.selected=i end);hit(xx+tw-16,y+28,16,26,function() S.closeTab(w,i) end) end
+                    local t=cur(w);if t then
+                        local lines=split(t.s);local row,col=locate(t);local cw=8;local rh=15;local gx=ex+43;local nc=math.max(1,math.floor((ew-48)/cw));local nr=math.max(1,math.floor((bottom-ey)/rh));t.rows=nr;t.cols=nc;t.top=clamp(t.top,1,math.max(1,#lines));local a,b=selectRange(t);local p=offset(t,t.top,0)
+                        for i=1,nr do local j=t.top+i-1;local l=lines[j];if l then local yy=ey+(i-1)*rh;label(tostring(j),ex+4,yy,34,10,muted);if j==row then rect(gx,yy,ew-43,rh,{31,39,52}) end
+                            local lo=math.max(a-p,t.left);local hi=math.min(b-p,#l,t.left+nc);if hi>lo then rect(gx+(lo-t.left)*cw,yy,(hi-lo)*cw,rh,{45,78,115}) end
+                            local color=l:match('^%s*%-%-') and green or l:match('^%s*@') and {193,161,242} or l:match('^%s*#') and {111,181,255} or l:match('^%s*local%s') and {193,161,242} or fg
+                            local shown=clean(l:sub(t.left+1,t.left+nc));text(shown,gx,yy,12,color,false,'Monospaced')
+                            if row==j and col>=t.left and col<=t.left+nc then rect(gx+(col-t.left)*cw,yy,1,rh,fg) end;p=p+#l+1
+                        end end
+                        hit(gx,ey,ew-43,nr*rh,function() end);w.editor={gx=gx,ey=ey,ew=ew-43,h=nr*rh,cw=cw,rh=rh}
+                    end
+                end
+                rect(x,bottom,ww,20,blue);label(w.msg,x+6,bottom+4,ww-12,10,fg)
+                end
+                if w.input then local a=w.input;local mw=math.min(360,ww-20);local mx=x+math.floor((ww-mw)/2);local my=y+math.floor((hh-88)/2);round(mx,my,mw,88,7,bar);label(a.label,mx+10,my+10,mw-20,12,fg,true);rect(mx+10,my+31,mw-20,25,bg);label(a.value:sub(-math.floor((mw-30)/8))..'_',mx+15,my+37,mw-30,12,fg);label('ENTER: confirmar | ESC: cancelar',mx+10,my+65,mw-20,10,muted) end
+            end
+            function S.click(w,x,y) if not w.pub and not w.preview and not w.aiReview and not w.input and not w.home and w.editor and cur(w) then local a=w.editor;if inside(x,y,a.gx,a.ey,a.ew,a.h) then local t=cur(w);if w.shift then t.anchor=t.anchor or t.pos else t.anchor=nil end;t.pos=offset(t,t.top+math.floor((y-a.ey)/a.rh),t.left+math.floor((x-a.gx)/a.cw));dirty=true;return true end end end
+            function S.scroll(w,x,d) if w.pub then return end;if w.aiReview then w.aiScroll=math.max(0,(w.aiScroll or 0)+d*3);dirty=true;return end;if w.preview then w.previewScroll=math.max(0,(w.previewScroll or 0)+d*32);dirty=true;return end;local xx,_,ww=nativeBounds(w);if x<xx+math.min(145,math.floor(ww*.26)) then w.fo=math.max(0,w.fo+d) elseif not w.home and cur(w) then local t=cur(w);t.top=clamp(t.top+d*3,1,math.max(1,#split(t.s)-(t.rows or 8)+1)) end;dirty=true end
+            return S
+        end)()
         -- WorldWeb Neo: native DirectGPU browser; all tabs have independent documents and history.
         function pm.web.newTab(w,url)
             if #w.tabs>=8 then w.note='Limite: 8 pestanas';dirty=true;return end
@@ -7980,7 +8435,7 @@ end
                 if not p.done and p.path=='/apps/'..e.name then w.msg='Cierra la app antes de reemplazarla'; w.bad=true; return end
             end
             local price=v.r and 0 or e.price
-            if price>balance() then w.msg='Saldo insuficiente'; w.bad=true; return end
+            if price>balance() and not e.cloud then w.msg='Saldo insuficiente'; w.bad=true; return end
             w.confirm={label=(v.r and 'Reemplazar ' or 'Instalar ')..e.name,detail=price>0 and ('Compra por $'..price..' | servidor #'..e.server) or 'Gratis. Sin reiniciar WorldOS.',fn=function() pm.store.run(w,'install',e) end}
             dirty=true
         end
@@ -8056,6 +8511,7 @@ end
             if w.kind=='bank' then pm.bank.draw(w); return end
             if w.kind=='store' then pm.store.draw(w); return end
             if w.kind=='web' then pm.web.draw(w); return end
+            if w.kind=='studio' then pm.studio.draw(w); return end
             local x,y,ww,hh=nativeBounds(w); w.hits={}
             local function hit(label,a,b,c,d,fn,col)
                 button(label,a,b,c,d,col); w.hits[#w.hits+1]={x=a,y=b,w=c,h=d,fn=fn}
@@ -8131,7 +8587,9 @@ end
         nativeOpen=function(title)
             local w=nativeWindows[title]
             if not w then
-                if title=='WorldWeb' then
+                if title=='World Studio' then
+                    w={kind='studio',title='World Studio | Cloud',x=8,y=5,w=math.min(624,W-16),h=math.min(316,H-TASK-10),hidden=true};pm.studio.init(w)
+                elseif title=='WorldWeb' then
                     local ok,reason=allowed('web_browser');if not ok then status=tostring(reason or 'WorldWeb no disponible');dirty=true;return end
                     w={kind='web',title='WorldWeb Neo',x=8,y=5,w=math.min(624,W-16),h=math.min(316,H-TASK-10),hidden=true,tabs={},selected=1,note='',bookmarks=pm.web.loadBookmarks()};pm.web.newTab(w)
                 elseif title=='Tienda' then
@@ -8179,7 +8637,7 @@ end
             button('X',w.x+w.w-25,w.y+3,20,20,C.red)
             if w.kind=='app' then renderApp(w)
             elseif w.kind=='settings' then drawSettings(w)
-            elseif w.kind=='files' or w.kind=='guard' or w.kind=='bank' or w.kind=='store' or w.kind=='web' then drawNative(w)
+            elseif w.kind=='files' or w.kind=='guard' or w.kind=='bank' or w.kind=='store' or w.kind=='web' or w.kind=='studio' then drawNative(w)
             elseif w.kind=='tasks' then pm.drawTasks(w)
             elseif w.kind=='launcher' then
                 desktop.startHits={}
@@ -8281,6 +8739,7 @@ end
             desktop.taskHits={}
             local pins={{kind='start',title='Inicio'},{kind='pin',title='Archivos'},{kind='pin',title='Tienda'},{kind='pin',title='Configuracion'},{kind='about',title='Sistema'}}
             pins[#pins+1]={kind='native',title='WorldWeb'}
+            if nativeWindows['World Studio'] then pins[#pins+1]={kind='native',title='World Studio'} end
             if nativeWindows.Antivirus then pins[#pins+1]={kind='native',title='Antivirus'} end
             if nativeWindows['WorldPay Banking'] then pins[#pins+1]={kind='native',title='WorldPay Banking'} end
             local processes={}; for _,p in pairs(pm.processes) do processes[#processes+1]=p end
@@ -8366,7 +8825,7 @@ end
                 elseif x>=w.x+w.w-48 and w.kind~='launcher' then maximize(w)
                 elseif x>=w.x+w.w-72 then minimize(w)
                 else startDrag(w,x,y); if drag then drag.latched=true; status='Mover: pulsa otra vez para colocar' end end
-            elseif (w.kind=='files' or w.kind=='guard' or w.kind=='tasks' or w.kind=='bank' or w.kind=='store' or w.kind=='web') and b==1 then nativeHit(w,x,y)
+            elseif (w.kind=='files' or w.kind=='guard' or w.kind=='tasks' or w.kind=='bank' or w.kind=='store' or w.kind=='web' or w.kind=='studio') and b==1 then nativeHit(w,x,y)
             elseif w==settings and b==1 then
                 for _,h in ipairs(configHits) do if inside(x,y,h.x,h.y,h.w,h.h) then h.fn(); break end end
             elseif w.kind=='launcher' and b==1 then
@@ -8438,6 +8897,8 @@ end
                     if w.preview then w.preview.offset=math.max(0,math.min(math.max(0,#w.preview.lines-(w.per or 1)+1),w.preview.offset+d))
                     else w.offset=math.max(0,w.offset+d) end; dirty=true
                 end
+            elseif t=='mouse_scroll' and hitWindow(x,y) and hitWindow(x,y).kind=='studio' then
+                local d=e.direction or e.scroll or e.delta;if type(d)=='number' then pm.studio.scroll(hitWindow(x,y),x,d) end
             elseif t=='mouse_scroll' and hitWindow(x,y) and hitWindow(x,y).kind=='web' then
                 local w=hitWindow(x,y);local a=pm.web.current(w);local d=e.direction or e.scroll or e.delta
                 if type(d)=='number' and not w.menu then a.scroll=clamp(a.scroll+d*32,0,a.maxScroll or 0);dirty=true end
@@ -8524,7 +8985,7 @@ end
                 if drag then drag=nil; status='Movimiento cancelado'; dirty=true elseif active then close(active) end
             elseif t=='key' and e[2]==keys.f7 then nativeOpen('Procesos')
             elseif t=='key' and e[2]==keys.f8 then debug=not debug; dirty=true
-            elseif t=='key' and e[2]==keys.escape and full and not form and not (active and active.kind=='web' and active.edit) then full=nil; dirty=true
+            elseif t=='key' and e[2]==keys.escape and full and not form and not (active and ((active.kind=='web' and active.edit) or (active.kind=='studio' and (active.input or active.pub or active.preview or active.aiReview)))) then full=nil; dirty=true
             elseif form and (active==settings or form.owner==active) and (t=='char' or t=='paste' or t=='key') then
                 if t=='char' or t=='paste' then form.value=(form.value..e[2]):sub(1,128)
                 elseif e[2]==keys.backspace then form.value=form.value:sub(1,-2)
@@ -8548,12 +9009,13 @@ end
                 pm.web.tick();pm.web.browserTick(nativeWindows.WorldWeb)
                 tick=os.startTimer(0.05)
             elseif t=='key' or t=='key_up' or t=='char' or t=='paste' then
-                if active and active.kind=='app' then resumeApp(active,table.unpack(e)) elseif active and active.kind=='web' then pm.web.key(active,e) end
+                if active and active.kind=='app' then resumeApp(active,table.unpack(e)) elseif active and active.kind=='web' then pm.web.key(active,e) elseif active and active.kind=='studio' then pm.studio.key(active,e) end
             elseif t~='mouse_click' and t~='mouse_up' and t~='mouse_drag' and t~='mouse_scroll' then
                 pm.dispatch(e)
             end
             pm.web.event(e)
             pm.store.pump(e)
+            pm.studio.pump(e)
             if running and not pm.nativeOwner then
                 pm.updatePump(e)
                 local now=pm.motion.now()
@@ -8786,7 +9248,8 @@ function system_kernel.desktop()
             {num = "2", title = "Configuracion", meta = "Tema y sistema", action = app_config},
             {num = "3", title = "Tienda", meta = "Cloud", action = app_appstore_client},
             {num = "4", title = "Mis Apps", meta = "Lanzador", action = app_instaladas},
-            {num = "5", title = "DevStudio", meta = "Crear Apps", action = app_devstudio},
+            {num = "5", title = "World Studio", meta = "Crear y publicar", action = app_devstudio},
+            {title = "DevStudio clasico", meta = "Publicar e IA", action = app_devstudio},
             {num = "6", title = "Borrar Apps", meta = "Gestion", action = app_admin_apps},
             {num = "7", title = "Archivos", meta = "Explorador", action = app_filemanager},
             {num = "8", title = "Ejecutar Disco", meta = "Portables", action = app_abrir_disquete},
@@ -8835,6 +9298,7 @@ function system_kernel.services()
                 getDesktop=load_desktop_config, saveDesktop=save_desktop_config,
                 log=write_log, update=perform_system_update,
                 store=appstore_service, storeHost=app_appstore_server, webHost=app_web_server,
+                cloud=cloud_service,studioAI=ask_ai_for_dev,
                 bank={getPin=get_bank_pin,setPin=set_bank_pin,normalize=normalize_pin,
                     history=function()
                         local list={}; local path='/world_data/logs/system.log'
