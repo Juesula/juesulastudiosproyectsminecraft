@@ -916,7 +916,8 @@ local function load_apps_registry()
                 version = version,
                 server = tonumber(server),
                 price = tonumber(price) or 0,
-                pastebin = pastebin or ""
+                pastebin = (pastebin or ""):match("^https://raw%.githubusercontent%.com/") and "" or (pastebin or ""),
+                github_url = (pastebin or ""):match("^https://raw%.githubusercontent%.com/") and pastebin or nil
             }
         end
     end
@@ -929,7 +930,7 @@ end
 local function save_apps_registry(registry)
     local h = fs.open(APPS_CFG, "w")
     for name, data in pairs(registry) do
-        h.writeLine(string.format("%s|%s|%s|%s|%s", name, data.version or "", tostring(data.server or ""), tostring(data.price or 0), data.pastebin or ""))
+        h.writeLine(string.format("%s|%s|%s|%s|%s", name, data.version or "", tostring(data.server or ""), tostring(data.price or 0), data.github_url or data.pastebin or ""))
     end
     h.close()
     apps_registry_cache = registry
@@ -3167,6 +3168,33 @@ local cloud_service=(function()
 end)()
 
 local appstore_service = {}
+-- Accept public GitHub file links and canonical raw links, never arbitrary HTTP hosts.
+function appstore_service.githubURL(url)
+    if type(url)~="string" or #url>2048 then return nil end
+    url=url:gsub("^%s+",""):gsub("%s+$",""):gsub("%?raw=true$","")
+    local owner,repo,tail=url:match("^https://github%.com/([%w%-]+)/([%w._%-]+)/blob/(.+)$")
+    if not owner then owner,repo,tail=url:match("^https://raw%.githubusercontent%.com/([%w%-]+)/([%w._%-]+)/(.+)$") end
+    if not owner or repo=="." or repo==".." or not tail:match("^[%w%._%-%/~%%]+$") or not tail:match("^[^/]+/.+") or tail:find("//",1,true) or tail:sub(-1)=="/" then return nil end
+    if tail:gsub("%%[%da-fA-F][%da-fA-F]",""):find("%%") then return nil end
+    for part in tail:gmatch("[^/]+") do
+        local decoded=part:gsub("%%(%x%x)",function(h) return string.char(tonumber(h,16)) end)
+        if decoded=="." or decoded==".." or decoded:find("[/%\\%c|?#]") then return nil end
+    end
+    return "https://raw.githubusercontent.com/"..owner.."/"..repo.."/"..tail
+end
+function appstore_service.githubDownload(url)
+    url=assert(appstore_service.githubURL(url),"URL de archivo GitHub invalida")
+    assert(http and http.get,"HTTP desactivado en CC:Tweaked")
+    local response,reason,failure=http.get({url=url,binary=true,redirect=false})
+    if not response then
+        local code=failure and failure.getResponseCode and failure.getResponseCode()
+        if failure then pcall(failure.close) end
+        error("GitHub HTTP "..tostring(code or "")..": "..tostring(reason or "sin respuesta"),0)
+    end
+    local ok,source=pcall(response.readAll);pcall(response.close)
+    assert(ok and type(source)=="string" and #source>0,"Archivo GitHub vacio o no disponible")
+    return source
+end
 function appstore_service.validName(name)
     return type(name)=="string" and #name>0 and #name<=100 and not name:find("[/\\|%c]")
         and name~="." and name~=".." and name:find("%S")~=nil
@@ -3176,12 +3204,14 @@ function appstore_service.normalize(app,id,label)
     local price=tonumber(app.price) or 0
     if price~=price or price<0 or price>100000000 then return end
     local function safe(v,n) return tostring(v or ""):gsub("[%c|]"," "):sub(1,n) end
-    local source=app.source_type=="file" and "file" or "pastebin"
+    local source=app.source_type=="file" and "file" or app.source_type=="github" and "github" or "pastebin"
+    local github=source=="github" and appstore_service.githubURL(app.source_value or app.github_url) or nil
+    if source=="github" and not github then return end
     local pid=type(app.pastebin)=="string" and app.pastebin or ""
     if pid=="" and source=="pastebin" and type(app.source_value)=="string" then pid=app.source_value end
     if not pid:match("^[%w]+$") or #pid>64 then pid="" end
     if source=="pastebin" and pid=="" then return end
-    return {server=id,label=safe(label,50),name=app.name,pastebin=pid,description=safe(app.description,240),version=safe(app.version,32),price=price,source_type=source,cloud=app.cloud==true,owner=app.owner}
+    return {server=id,label=safe(label,50),name=app.name,pastebin=pid,description=safe(app.description,240),version=safe(app.version,32),price=price,source_type=source,source_value=github,cloud=app.cloud==true,owner=app.owner}
 end
 local function appstore_fetch_list(timeout)
     local results,seen={},{}
@@ -3259,6 +3289,9 @@ function appstore_service.install(raw,stage)
                     elseif msg.error then os.cancelTimer(timer); error(tostring(msg.error),0) end
                 end
             end
+        elseif e.source_type=="github" then
+            local source=appstore_service.githubDownload(e.source_value)
+            local f=assert(fs.open(temp,"wb"),"No se pudo guardar la descarga");local wrote,why=pcall(f.write,source);f.close();assert(wrote,why)
         else
             assert(shell.run("pastebin","get",e.pastebin,temp) and fs.exists(temp) and not fs.isDir(temp),"Pastebin no pudo descargar la app")
         end
@@ -3274,7 +3307,7 @@ function appstore_service.install(raw,stage)
             fs.delete(dest); deleted=true
         end
         fs.move(temp,dest); installed=true
-        nextRegistry[e.name]={version=e.version,server=e.server,price=previous and previous.price or e.price,pastebin=e.source_type=="pastebin" and e.pastebin or ""}
+        nextRegistry[e.name]={version=e.version,server=e.server,price=previous and previous.price or e.price,pastebin=e.source_type=="pastebin" and e.pastebin or "",github_url=e.source_type=="github" and not e.cloud and e.source_value or nil}
         registered=true; save_apps_registry(nextRegistry)
         if price>0 and not e.cloud then
             assert(subSaldo(price),"Saldo insuficiente"); charged=true
@@ -3348,7 +3381,7 @@ local function app_appstore_server()
         print("3) Cambiar descripcion")
         print("4) Cambiar version")
         print("5) Cambiar precio")
-        print("6) Cambiar fuente (archivo o Pastebin)")
+        print("6) Cambiar fuente (archivo/Pastebin/GitHub)")
         print("7) Guardar y comenzar a alojar")
         print("8) Volver")
 
@@ -3363,7 +3396,7 @@ local function app_appstore_server()
         elseif op == "2" then
             io.write("\nNuevo Pastebin ID: ")
             local p = read_with_home()
-            if p ~= "" then cfg.pastebin = p end
+            if p ~= "" then cfg.pastebin = p;if cfg.source_type=="pastebin" then cfg.source_value=p end end
         elseif op == "3" then
             io.write("\nNueva descripcion: ")
             local d = read_with_home()
@@ -3381,6 +3414,7 @@ local function app_appstore_server()
             header("FUENTE DE APP")
             print("\n1) Usar Pastebin")
             print("2) Usar archivo local")
+            print("3) Usar URL de GitHub")
             io.write("\nOpción: ")
             local source = read_with_home()
             if source == "1" then
@@ -3398,8 +3432,32 @@ local function app_appstore_server()
                     cfg.source_type = "file"
                     cfg.source_value = path
                 end
+            elseif source == "3" then
+                print("Pega el enlace de un archivo publico de GitHub.")
+                print("Acepta github.com/.../blob/... o raw.githubusercontent.com/...")
+                io.write("\nURL: ")
+                local url=appstore_service.githubURL(read_with_home())
+                if url then
+                    cfg.source_type="github";cfg.source_value=url;cfg.pastebin=""
+                else
+                    print("\nURL invalida. Usa un enlace HTTPS al archivo, no al repositorio.")
+                    wait()
+                end
             end
         elseif op == "7" then
+            local ready=true
+            if cfg.source_type=="github" then
+                print("\nComprobando archivo de GitHub...")
+                local ok,err=pcall(function()
+                    local url=assert(appstore_service.githubURL(cfg.source_value),"URL invalida")
+                    local source=appstore_service.githubDownload(url)
+                    local chunk,syntax=load(source,"@github-app","t",_ENV)
+                    assert(chunk,"Lua invalido: "..tostring(syntax))
+                    cfg.source_value=url;cfg.pastebin=""
+                end)
+                if not ok then ready=false;print(tostring(err));wait() end
+            end
+            if ready then
             save_appstore_cfg(cfg)
             HOST_STATE.appstore_cfg = cfg
             HOST_STATE.appstore_requests = 0
@@ -3434,6 +3492,7 @@ local function app_appstore_server()
             write_log("AppStore host iniciado", "WEB")
             appstore_host_panel()
             break
+            end
         elseif op == "8" then
             return
         end
@@ -8935,7 +8994,7 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             end
             for name,r in pairs(registry) do
                 if not seen[name] and svc.store.validName(name) then
-                    local e={name=name,server=r.server,version=r.version or '',price=0,pastebin=r.pastebin or '',source_type='pastebin',description='App registrada. Servidor no visible.'}
+                    local e={name=name,server=r.server,version=r.version or '',price=0,pastebin=r.pastebin or '',source_type=r.github_url and 'github' or 'pastebin',source_value=r.github_url,description='App registrada. Servidor no visible.'}
                     list[#list+1]={e=e,state='offline',r=r}; counts.owned=counts.owned+1
                 end
             end
@@ -8954,7 +9013,7 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             if pm.storeJob then return end
             local e=v.e
             if v.state=='conflict' or v.state=='older' then w.msg=v.state=='older' and 'El servidor ofrece una version anterior' or 'Esta app pertenece a otro servidor'; w.bad=true; return end
-            if v.state=='offline' and (not e.server or e.pastebin=='') then w.msg='Busca el servidor original para actualizar'; w.bad=true; return end
+            if v.state=='offline' and (not e.server or (e.pastebin=='' and not e.source_value)) then w.msg='Busca el servidor original para actualizar'; w.bad=true; return end
             for _,p in pairs(pm.processes) do
                 if not p.done and p.path=='/apps/'..e.name then w.msg='Cierra la app antes de reemplazarla'; w.bad=true; return end
             end
@@ -9001,10 +9060,10 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                 text(e.name:sub(1,1):upper(),sx+18,ry+12,17,C.white,true)
                 local room=math.floor((sw-157)/7)
                 label(e.name,sx+49,ry+4,room,C.ink,true,13)
-                local version='v'..(e.version~='' and e.version or '?')..'  |  #'..tostring(e.server or '?')
+                local version='v'..(e.version~='' and e.version or '?')..'  |  #'..tostring(e.server or '?')..(e.source_type=='github' and ' | GitHub' or '')
                 if v.state=='update' then version='v'..v.r.version..' > v'..e.version end
                 label(version,sx+49,ry+19,math.floor((sw-157)/6),C.muted,false,10)
-                label(e.description~='' and e.description or (e.source_type=='file' and 'Archivo de red' or 'Pastebin'),sx+49,ry+31,math.floor((sw-157)/6),C.muted,false,10)
+                label(e.description~='' and e.description or (e.source_type=='file' and 'Archivo de red' or e.source_type=='github' and 'GitHub' or 'Pastebin'),sx+49,ry+31,math.floor((sw-157)/6),C.muted,false,10)
                 local caption=({update='Actualizar',installed='Reinstalar',restore='Restaurar',offline='Reinstalar',conflict='Bloqueada',older='Anterior',['local']='Reemplazar'})[v.state] or (e.price>0 and '$'..tostring(e.price) or 'Instalar')
                 hit(caption,sx+sw-99,ry+10,92,27,function() pm.store.choose(w,v) end,(v.state=='conflict' or v.state=='older' or pm.storeJob) and C.card or C.accent)
             end
