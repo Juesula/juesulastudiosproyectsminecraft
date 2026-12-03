@@ -7837,7 +7837,7 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                 w.log[#w.log+1]={who=who,s=tostring(s)}
                 saveChats(w);dirty=true
             end
-            local function finish(w,s,remember) if remember and w.task then w.history[#w.history+1]={request=w.task:sub(1,2000),reply=tostring(s):sub(1,2000)};while #w.history>3 do table.remove(w.history,1) end end;w.busy=false;w.pending=nil;w.task=nil;w.results=nil;add(w,'WorldAI',s) end
+            local function finish(w,s,remember) if remember and w.task then w.history[#w.history+1]={request=w.task:sub(1,2000),reply=tostring(s):sub(1,2000)};while #w.history>3 do table.remove(w.history,1) end end;w.busy=false;w.pending=nil;w.authorizing=nil;w.task=nil;w.results=nil;add(w,'WorldAI',s) end
             local function result(w,tool,ok,s)
                 local value=tostring(s):sub(1,A.maxText);add(w,'Sistema',tool..': '..(ok and 'OK' or 'ERROR')..' | '..(tool=='read_file' and (ok and 'Contenido compartido con IA' or value) or value))
                 pcall(svc.log,'WorldAI '..tool..' '..(ok and 'OK' or 'ERROR'),'AI')
@@ -7865,14 +7865,15 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                 w.pending={tool=t,args=a,review=review};w.reviewScroll=0;dirty=true
             end
             function A.approve(w)
-                local p=w.pending;if not p or not w.task or active~=w or w.hidden then return end
+                local p=w.pending;if not p or w.authorizing or not w.task or active~=w or w.hidden then return end
                 if not svc.aiAllowed() then return finish(w,'Permiso de IA desactivado') end
                 -- If a file changed after the review, require a new explicit review.
                 local ok,review=pcall(describe,p.tool,p.args);if not ok then w.pending=nil;return result(w,p.tool,false,review) end
                 if review~=p.review then p.review=review;w.reviewScroll=0;dirty=true;return end
                 -- Revalidate on the server immediately before any authorized operation.
                 if not hasTool(w,p.tool) then return finish(w,'Herramienta no disponible en tu plan') end
-                if not job(w,function() return svc.aiPlans.authorize(p.tool) end,function(plan,err,last)
+                if job(w,function() return svc.aiPlans.authorize(p.tool) end,function(plan,err,last)
+                    w.authorizing=nil;dirty=true
                     updatePlan(w,plan or last)
                     if w.pending~=p or not w.task then return end
                     if not plan or not hasTool(w,p.tool) then return finish(w,'Autorizacion denegada: '..tostring(err)) end
@@ -7880,7 +7881,10 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                     local ok,review=pcall(describe,p.tool,p.args);if not ok then w.pending=nil;return result(w,p.tool,false,review) end
                     if review~=p.review then p.review=review;w.reviewScroll=0;dirty=true;return end
                     w.pending=nil;local success,s=pcall(execute,p.tool,p.args);result(w,p.tool,success,s)
-                end) then dirty=true end
+                end) then
+                    -- Hide the review immediately, but retain it for server validation and re-review.
+                    w.authorizing=p;dirty=true
+                end
             end
             function A.cancel(w) w.generation=w.generation+1;finish(w,'Tarea detenida. Las acciones ya realizadas se conservan.') end
             function A.pump(e)
@@ -7928,7 +7932,7 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                 local out={};for line in (tostring(s)..'\n'):gmatch('(.-)\n') do line=clean(line);if line=='' then out[#out+1]='' else for i=1,#line,n do out[#out+1]=line:sub(i,i+n-1) end end end;return out
             end
             function A.scroll(w,d)
-                if w.pending then w.reviewScroll=math.max(0,w.reviewScroll+d*3)
+                if w.pending and not w.authorizing then w.reviewScroll=math.max(0,w.reviewScroll+d*3)
                 elseif w.plans then return
                 elseif w.chatList then w.chatPage=clamp(w.chatPage+(d<0 and -1 or 1),1,w.chatPages or 1)
                 else
@@ -8014,7 +8018,7 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                     if w.chatSaveError then label('No se pudo guardar en disco',x+10,bottom+34,n,{255,191,110},11) end
                     return
                 end
-                if w.pending then
+                if w.pending and not w.authorizing then
                     local amber={255,191,110};local reviewWidth=math.max(4,math.floor((ww-32)/12))
                     round(x+10,top,ww-20,32,5,{48,41,38});rect(x+10,top+3,3,26,amber)
                     label(toolNames[w.pending.tool] or w.pending.tool,x+19,top+3,math.max(4,n-5),fg,12)
@@ -8093,7 +8097,7 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                         hit('^',sx,top,26,13,function() A.scroll(w,-1) end)
                         hit('v',sx,top+14,26,13,function() A.scroll(w,1) end)
                     end
-                    if w.task then label('Consultando WorldServer... paso '..w.steps..'/'..A.maxSteps,x+10,bottom+10,n,muted);hit('Detener',x+ww-94,bottom+30,84,24,function() A.cancel(w) end)
+                    if w.task then label(w.authorizing and 'Validando permiso...' or ('Consultando WorldServer... paso '..w.steps..'/'..A.maxSteps),x+10,bottom+10,n,muted);hit('Detener',x+ww-94,bottom+30,84,24,function() A.cancel(w) end)
                     else rect(x+10,bottom+4,ww-90,27,panel);label(w.input=='' and 'Escribe una tarea...' or w.input:sub(-math.max(4,n-13))..'_',x+15,bottom+11,n-11,w.input=='' and muted or fg);hit('Enviar',x+ww-75,bottom+4,65,27,function() A.send(w) end,blue);hit('Limpiar chat',x+10,bottom+34,108,22,function() w.log={};w.history={};w.scroll=0;w.followChat=true;saveChats(w);dirty=true end);hit('Abrir Studio',x+123,bottom+34,106,22,function() nativeOpen('World Studio') end) end
                     if w.chatSaveError then label('Error al guardar chat',x+ww-145,bottom+38,19,{255,191,110},10) end
                 end
