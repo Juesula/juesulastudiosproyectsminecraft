@@ -2969,7 +2969,7 @@ load_appstore_apps = function()
 
     if not fs.exists(APPSTORE_APPS_CFG) then
         local cfg = load_appstore_cfg()
-        appstore_apps_cache = {cfg}
+        appstore_apps_cache = fs.exists(APPSTORE_CFG) and {cfg} or {}
         appstore_apps_cached_at = current
         return appstore_apps_cache
     end
@@ -3212,6 +3212,72 @@ function appstore_service.normalize(app,id,label)
     if not pid:match("^[%w]+$") or #pid>64 then pid="" end
     if source=="pastebin" and pid=="" then return end
     return {server=id,label=safe(label,50),name=app.name,pastebin=pid,description=safe(app.description,240),version=safe(app.version,32),price=price,source_type=source,source_value=github,cloud=app.cloud==true,owner=app.owner}
+end
+-- Publisher management is local to this host, not a remote deletion endpoint.
+function appstore_service.published()
+    local out={}
+    if HOST_STATE.appstore_enabled then
+        for _,a in ipairs(load_appstore_apps()) do
+            if type(a)=='table' and appstore_service.validName(a.name) then
+                local c={};for k,v in pairs(a) do c[k]=v end;out[#out+1]=c
+            end
+        end
+    end
+    table.sort(out,function(a,b) return a.name:lower()<b.name:lower() end)
+    return out,HOST_STATE.appstore_enabled,HOST_STATE.appstore_requests
+end
+function appstore_service.publish(d)
+    local ok,err=pcall(function()
+        local allowed,why=is_feature_allowed("cloud_appstore");assert(allowed,why)
+        assert(modem_present and rednet.isOpen(),"Se requiere modem activo")
+        assert(appstore_service.validName(d.name),"Nombre de app invalido")
+        local price=tonumber(d.price);assert(price and price==price and price>=0 and price<=100000000,"Precio invalido")
+        assert(type(d.version)=='string' and #d.version>0 and #d.version<=32 and not d.version:find("[%c|]"),"Version invalida")
+        assert(type(d.description)=='string' and #d.description<=240 and not d.description:find("[%c|]"),"Descripcion invalida")
+        local e={name=d.name,version=d.version,description=d.description,price=price,source_type=d.source_type,source_value=d.source_value,pastebin=""}
+        if e.source_type=="github" then
+            e.source_value=assert(appstore_service.githubURL(e.source_value),"URL de GitHub invalida")
+            local source=appstore_service.githubDownload(e.source_value)
+            local chunk,syntax=load(source,"@github-app","t",_ENV);assert(chunk,"Lua invalido: "..tostring(syntax))
+        elseif e.source_type=="pastebin" then
+            assert(type(e.source_value)=="string" and #e.source_value<=64 and e.source_value:match("^[%w]+$"),"ID de Pastebin invalido");e.pastebin=e.source_value
+        elseif e.source_type=="file" then
+            assert(type(e.source_value)=="string" and #e.source_value>0 and not e.source_value:find("%c") and fs.exists(e.source_value) and not fs.isDir(e.source_value),"Archivo local no encontrado")
+            local h=assert(fs.open(e.source_value,"r"));local source=h.readAll();h.close()
+            assert(type(source)=="string" and #source>0,"Archivo vacio")
+            local chunk,syntax=load(source,"@local-app","t",_ENV);assert(chunk,"Lua invalido: "..tostring(syntax))
+        else error("Fuente invalida",0) end
+        local apps={};local replaced=false
+        if HOST_STATE.appstore_enabled then
+            for _,a in ipairs(load_appstore_apps()) do
+                if a.name==e.name then if not replaced then apps[#apps+1]=e;replaced=true end
+                else apps[#apps+1]=a end
+            end
+        end
+        if not replaced then apps[#apps+1]=e end
+        save_appstore_apps(apps)
+        save_hosting_state({web=HOST_STATE.web_enabled,appstore=true})
+        HOST_STATE.appstore_enabled=true;HOST_STATE.appstore_cfg=e
+        pcall(write_log,"AppStore publicada: "..e.name,"WEB")
+    end)
+    return ok,ok and "App publicada correctamente" or tostring(err)
+end
+function appstore_service.unpublish(name)
+    local ok,err=pcall(function()
+        assert(appstore_service.validName(name),"Nombre invalido")
+        assert(HOST_STATE.appstore_enabled,"El alojamiento ya esta desactivado")
+        local apps,found={},false
+        for _,a in ipairs(load_appstore_apps()) do
+            if a.name==name then found=true else apps[#apps+1]=a end
+        end
+        assert(found,"La app ya no esta publicada")
+        save_appstore_apps(apps)
+        local enabled=#apps>0
+        save_hosting_state({web=HOST_STATE.web_enabled,appstore=enabled})
+        HOST_STATE.appstore_enabled=enabled;HOST_STATE.appstore_cfg=apps[1]
+        pcall(write_log,"AppStore retirada: "..name,"WEB")
+    end)
+    return ok,ok and "App retirada. No se han borrado archivos." or tostring(err)
 end
 local function appstore_fetch_list(timeout)
     local results,seen={},{}
@@ -8954,11 +9020,12 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
         pm.store={}
         function pm.store.run(w,kind,entry)
             if pm.storeJob or pm.updateState then return end
-            if entry then for _,p in pairs(pm.processes) do if not p.done and p.path=='/apps/'..entry.name then w.msg='Cierra la app antes de reemplazarla'; w.bad=true; dirty=true; return end end end
-            local j={owner=w,kind=kind,path=entry and '/apps/'..entry.name or nil,phase=kind=='list' and 'Buscando servidores' or 'Preparando descarga',buffer=window.create(parent,1,1,cols,rows,false)}
+            if kind=='install' and entry then for _,p in pairs(pm.processes) do if not p.done and p.path=='/apps/'..entry.name then w.msg='Cierra la app antes de reemplazarla'; w.bad=true; dirty=true; return end end end
+            local j={owner=w,kind=kind,path=kind=='install' and entry and '/apps/'..entry.name or nil,phase=kind=='list' and 'Buscando servidores' or kind=='publish' and 'Validando publicacion' or 'Preparando descarga',buffer=window.create(parent,1,1,cols,rows,false)}
             pm.storeJob=j; w.msg=''; w.bad=false; w.confirm=nil; dirty=true
             j.co=coroutine.create(function()
                 if kind=='list' then return true,svc.store.list(2) end
+                if kind=='publish' then return svc.store.publish(entry) end
                 return svc.store.install(entry,function(phase)
                     j.phase=({download='Descargando',verify='Verificando Lua',install='Sustituyendo archivo'})[phase] or phase
                     dirty=true; sleep(0.05)
@@ -8980,6 +9047,7 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                     w.msg=#b>0 and (#b..' apps disponibles en la red') or (svc.store.online() and 'No hay servidores publicados' or 'Sin modem: biblioteca local')
                 else
                     w.msg=tostring(ok and b or a); refreshDesktop()
+                    if j.kind=='publish' and not w.bad then w.pubDraft=nil;w.pubPage=1;w.loaded=false end
                 end
                 dirty=true
             else j.filter=a end
@@ -9022,6 +9090,85 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             w.confirm={label=(v.r and 'Reemplazar ' or 'Instalar ')..e.name,detail=price>0 and ('Compra por $'..price..' | servidor #'..e.server) or 'Gratis. Sin reiniciar WorldOS.',fn=function() pm.store.run(w,'install',e) end}
             dirty=true
         end
+        function pm.store.drawPublisher(w,sx,y,sw,hh,label,hit,ice)
+            local apps,hosting,requests=svc.store.published()
+            local busy=pm.storeJob~=nil
+            local footer=y+hh-45
+            local function msg(s,bad) w.msg=s;w.bad=bad;dirty=true end
+            local function edit(a)
+                if busy then return end
+                w.pubDraft={name=a and a.name or '',description=a and a.description or '',version=a and a.version or '1.0.0',price=tostring(a and a.price or 0),source_type=a and a.source_type or 'github',source_value=a and ((a.source_type=='pastebin' and a.pastebin) or a.source_value) or ''}
+                w.pubOriginal=a and a.name or nil;w.msg='';w.bad=false;dirty=true
+            end
+            text('Publicar apps',sx,y+8,20,C.ink,true)
+            label((hosting and 'HOST ACTIVO' or 'SIN ALOJAMIENTO')..' | '..#apps..' apps | '..tostring(requests or 0)..' peticiones',sx,y+34,math.floor(sw/6),hosting and C.green or C.muted,true,10)
+            local d=w.pubDraft
+            if d then
+                local function field(key,title,limit,x,yy,width)
+                    label(title,x,yy,math.floor(width/6),C.muted,true,10)
+                    local v=tostring(d[key] or '')
+                    hit(v=='' and 'Introducir...' or short(v,math.max(4,math.floor((width-16)/7))),x,yy+13,width,23,function()
+                        if busy or (key=='name' and w.pubOriginal) then return end
+                        nativeForm(w,title,function(value) d[key]=value;dirty=true end,v)
+                        form.limit=limit;form.replaceOnType=true
+                    end,C.card)
+                end
+                local half=math.floor((sw-8)/2)
+                field('name','Nombre',100,sx,y+52,half)
+                field('version','Version',32,sx+half+8,y+52,sw-half-8)
+                field('description','Descripcion',240,sx,y+91,sw)
+                local third=math.floor((sw-12)/3)
+                for i,opt in ipairs({{'github','GitHub'},{'pastebin','Pastebin'},{'file','Archivo local'}}) do
+                    hit(opt[2],sx+(i-1)*(third+6),y+132,third,23,function()
+                        if not busy and d.source_type~=opt[1] then d.source_type=opt[1];d.source_value='';dirty=true end
+                    end,d.source_type==opt[1] and C.accent or C.card)
+                end
+                local pw=math.min(100,math.floor(sw/4))
+                field('source_value',d.source_type=='github' and 'URL de GitHub' or d.source_type=='pastebin' and 'ID Pastebin' or 'Ruta local',2048,sx,y+160,sw-pw-8)
+                field('price','Precio ($)',20,sx+sw-pw,y+160,pw)
+                hit('Volver',sx,footer+16,78,23,function() if not busy then w.pubDraft=nil;w.msg='';dirty=true end end,C.card)
+                hit(w.pubOriginal and 'Guardar cambios' or 'Publicar app',sx+sw-128,footer+16,128,23,function()
+                    if busy then return end
+                    if d.name=='' or d.source_value=='' then return msg('Completa el nombre y la fuente.',true) end
+                    w.confirm={label='Publicar '..d.name,detail='La app quedara disponible en la tienda.',fn=function()
+                        local copy={};for k,v in pairs(d) do copy[k]=v end;pm.store.run(w,'publish',copy)
+                    end}
+                end,C.accent)
+            else
+                hit('+ Nueva app',sx+sw-110,y+52,110,24,function() edit() end,C.accent)
+                label('Tus aplicaciones alojadas',sx,y+57,math.floor((sw-116)/7),C.ink,true,12)
+                local top=y+81;local rh=43;local per=math.max(1,math.floor((footer-top)/rh))
+                local pages=math.max(1,math.ceil(#apps/per));w.pubPage=clamp(w.pubPage or 1,1,pages)
+                for i=1,per do
+                    local a=apps[(w.pubPage-1)*per+i];if not a then break end
+                    local yy=top+(i-1)*rh
+                    round(sx,yy,sw,rh-4,5,C.white)
+                    label(a.name,sx+8,yy+4,math.max(4,math.floor((sw-162)/7)),C.ink,true,12)
+                    local source=({github='GitHub',pastebin='Pastebin',file='Archivo local'})[a.source_type] or 'Pastebin'
+                    label('v'..tostring(a.version or '')..' | '..source..' | $'..tostring(a.price or 0),sx+8,yy+21,math.max(4,math.floor((sw-162)/6)),C.muted,false,10)
+                    hit('Editar',sx+sw-144,yy+6,63,26,function() edit(a) end,C.card)
+                    hit('Retirar',sx+sw-76,yy+6,70,26,function()
+                        if busy then return end
+                        w.confirm={label='Retirar '..a.name,detail='Se quitara de la tienda, no del disco.',fn=function()
+                            local ok,why=svc.store.unpublish(a.name);msg(why,not ok)
+                            if ok then
+                                for j=#w.entries,1,-1 do if w.entries[j].server==os.getComputerID() and w.entries[j].name==a.name then table.remove(w.entries,j) end end
+                                w.loaded=false
+                            end
+                        end}
+                    end,C.red)
+                end
+                if #apps==0 then
+                    round(sx,top,sw,math.min(58,math.max(20,footer-top)),5,ice)
+                    label('No tienes aplicaciones alojadas.',sx+10,top+9,math.floor((sw-20)/7),C.ink,true,11)
+                    if footer-top>=38 then label('Pulsa Nueva app para empezar.',sx+10,top+26,math.floor((sw-20)/7),C.muted,false,10) end
+                end
+                hit('<',sx,footer+16,26,23,function() w.pubPage=math.max(1,w.pubPage-1) end,C.card)
+                hit('>',sx+32,footer+16,26,23,function() w.pubPage=math.min(pages,w.pubPage+1) end,C.card)
+                text(w.pubPage..' / '..pages,sx+66,footer+21,11,C.muted)
+            end
+            label(pm.storeJob and (pm.storeJob.phase..'...') or w.msg,sx,footer,math.floor(sw/6),w.bad and C.red or C.muted,true,10)
+        end
         function pm.store.draw(w)
             local x,y,ww,hh=nativeBounds(w); w.hits={}; w.modalHits={}
             local sidebar=132; local pad=12; local sx=x+sidebar+pad; local sw=ww-sidebar-pad*2
@@ -9041,8 +9188,11 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             text('WORLD',x+49,y+12,14,C.white,true); text('STORE',x+49,y+29,10,ice,true)
             local rows,count=pm.store.rows(w)
             tab('Descubrir',count.all,y+60); tab('Biblioteca',count.owned,y+96); tab('Actualizar',count.updates,y+132)
-            hit('Publicar',x+8,y+hh-62,sidebar-16,24,function() openApp({title='Publicar apps',meta='Sistema',action=svc.storeHost}) end,C.card)
+            hit('Publicar',x+8,y+hh-62,sidebar-16,24,function() w.tab='Publicar';w.msg='';w.bad=false;dirty=true end,w.tab=='Publicar' and C.accent or C.card)
             text(svc.store.online() and 'RED ACTIVA' or 'SIN MODEM',x+14,y+hh-27,10,ice,true)
+            if w.tab=='Publicar' then
+                pm.store.drawPublisher(w,sx,y,sw,hh,label,hit,ice)
+            else
             text(w.tab,sx,y+8,20,C.ink,true)
             label('$'..string.format('%.2f',balance()),sx+sw-94,y+15,14,C.green,true)
             hit(w.query=='' and 'Buscar apps...' or short(w.query,24),sx,y+36,sw-104,24,function() nativeForm(w,'Buscar en World Store',function(v) w.query=v; w.page=1 end,w.query) end,C.card)
@@ -9074,6 +9224,7 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             hit('>',sx+32,footer+16,26,23,function() w.page=math.min(pages,w.page+1) end,C.card)
             text(w.page..' / '..pages,sx+66,footer+21,11,C.muted)
             text(#rows..' apps',sx+sw-67,footer+21,11,C.muted)
+            end
             if w.confirm or (form and form.owner==w) then
                 local mw=math.min(350,ww-20); local a=x+math.floor((ww-mw)/2); local b=y+math.floor((hh-120)/2)
                 round(a,b,mw,120,8,C.shadow); round(a+2,b+2,mw-4,116,8,C.panel)
@@ -9579,8 +9730,11 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             elseif t=='key' and e[2]==keys.f8 then debug=not debug; dirty=true
             elseif t=='key' and e[2]==keys.escape and full and not form and not (active and ((active.kind=='web' and active.edit) or (active.kind=='ai' and active.task) or (active.kind=='studio' and (active.input or active.pub or active.preview or active.aiReview)))) then full=nil; dirty=true
             elseif form and (active==settings or form.owner==active) and (t=='char' or t=='paste' or t=='key') then
-                if t=='char' or t=='paste' then form.value=(form.value..e[2]):sub(1,128)
-                elseif e[2]==keys.backspace then form.value=form.value:sub(1,-2)
+                if t=='char' or t=='paste' then
+                    if form.replaceOnType then form.value='';form.replaceOnType=nil end
+                    form.value=(form.value..e[2]):sub(1,form.limit or 128)
+                elseif e[2]==keys.backspace then
+                    if form.replaceOnType then form.value='';form.replaceOnType=nil else form.value=form.value:sub(1,-2) end
                 elseif e[2]==keys.escape then form=nil
                 elseif e[2]==keys.enter then local f=form; form=nil; f.callback(f.value) end; dirty=true
             elseif t=='key' and e[2]==keys.escape and drag then drag=nil; dirty=true
