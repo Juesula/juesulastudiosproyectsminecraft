@@ -7948,6 +7948,28 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                 end
                 return out
             end
+            -- Presentation only: existing tool results remain unchanged on disk and on the server.
+            local toolNames={
+                list_files='Explorar archivos',list_apps='Ver aplicaciones',system_info='Informacion del sistema',
+                read_file='Leer archivo',write_file='Escribir archivo',mkdir='Crear carpeta',
+                copy_file='Copiar archivo',move_file='Mover archivo',trash_file='Mover a papelera',
+                open_app='Abrir aplicacion',open_web='Abrir pagina web',open_editor='Abrir en Studio',
+                set_theme='Cambiar tema',set_wallpaper='Cambiar fondo',publish_project='Publicar proyecto'
+            }
+            local function toolResult(m)
+                if m.who~='Sistema' then return end
+                local t,status,value=m.s:match('^([%w_]+): (%u+) | ([%s%S]*)$')
+                if not toolNames[t] or (status~='OK' and status~='ERROR') then return end
+                return t,status=='OK',value
+            end
+            local function toolDisplay(t,ok,value)
+                if not ok then
+                    -- Hide only the Lua source-location prefix; retain the exact diagnostic in Details.
+                    return (value:gsub('^[^\r\n]-:%d+:%s*','',1))
+                end
+                if t=='list_files' and value=='(vacia)' then return 'No hay archivos en esta carpeta.' end
+                return value
+            end
             function A.draw(w)
                 local x,y,ww,hh=nativeBounds(w);local bg={20,25,37};local panel={34,42,58};local fg={230,235,246};local muted={155,169,194};local blue={91,92,190};w.hits={}
                 local function label(s,a,b,n,c,size) text(short(s,math.max(4,n)),a,b,size or 12,c or fg) end
@@ -7993,22 +8015,73 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                     return
                 end
                 if w.pending then
-                    label('REVISA LA ACCION ANTES DE AUTORIZAR',x+10,top,n,{255,191,110},12);top=top+17;rows=math.max(1,rows-2);l=lines(w.pending.review:gsub('[^\32-\126\n\t]',function(c) return ('\\x%02X'):format(c:byte()) end):gsub('\t','    '),n);w.reviewScroll=math.min(w.reviewScroll,math.max(0,#l-rows))
-                    for i=1,rows do if l[i+w.reviewScroll] then label(l[i+w.reviewScroll],x+10,top+(i-1)*14,n) end end
+                    local amber={255,191,110};local reviewWidth=math.max(4,math.floor((ww-32)/12))
+                    round(x+10,top,ww-20,32,5,{48,41,38});rect(x+10,top+3,3,26,amber)
+                    label(toolNames[w.pending.tool] or w.pending.tool,x+19,top+3,math.max(4,n-5),fg,12)
+                    label('Requiere tu autorizacion',x+19,top+17,math.max(4,n-5),amber,10)
+                    top=top+36;rows=math.max(0,math.floor((bottom-12-top)/14))
+                    l=lines(w.pending.review:gsub('[^\32-\126\n\t]',function(c) return ('\\x%02X'):format(c:byte()) end):gsub('\t','    '),reviewWidth)
+                    w.reviewScroll=math.min(w.reviewScroll,math.max(0,#l-math.max(1,rows)))
+                    for i=1,rows do if l[i+w.reviewScroll] then text(l[i+w.reviewScroll],x+12,top+(i-1)*14,12,fg) end end
                     label('Desplaza para revisar | '..#l..' lineas',x+10,bottom-12,n,muted,10)
                     hit('Autorizar',x+10,bottom+5,95,25,function() A.approve(w) end,blue);hit('Denegar',x+110,bottom+5,88,25,function() A.cancel(w) end);hit('Subir',x+203,bottom+5,54,25,function() A.scroll(w,-1) end);hit('Bajar',x+262,bottom+5,54,25,function() A.scroll(w,1) end)
                 else
                     label(w.chats[w.chatIndex].title,x+10,top,math.max(4,n-8),muted,11)
                     top=top+16;rows=math.max(1,math.floor((bottom-top)/14))
                     local wrap=math.max(1,math.floor((ww-57)/12))
+                    w.toolDetails=w.toolDetails or setmetatable({},{__mode='k'})
+                    local cardWidth=math.max(1,ww-57)
+                    local cardWrap=math.max(1,math.floor((cardWidth-22)/12))
                     for _,m in ipairs(w.log) do
-                        l[#l+1]={m.who..':',m.who=='Tu' and {131,187,255} or muted}
-                        for _,a in ipairs(chatLines(m.s,wrap)) do l[#l+1]={a,fg} end
+                        local t,ok,value=toolResult(m)
+                        if t then
+                            local color=ok and {121,219,173} or {255,151,143}
+                            local fill=ok and {28,43,47} or {48,34,41}
+                            local header=ok and {34,55,57} or {65,42,49}
+                            l[#l+1]={toolNames[t],fg,card='head',fill=header,accent=color,status=ok and 'OK' or 'ERROR'}
+                            local shown=toolDisplay(t,ok,value)
+                            for _,line in ipairs(chatLines(shown,cardWrap)) do
+                                l[#l+1]={line,fg,card='body',fill=fill,accent=color}
+                            end
+                            if not ok and shown~=value then
+                                if w.toolDetails[m] then
+                                    for _,line in ipairs(chatLines(value,cardWrap)) do
+                                        l[#l+1]={line,muted,card='body',fill=fill,accent=color}
+                                    end
+                                end
+                                l[#l+1]={w.toolDetails[m] and '- Ocultar detalle' or '+ Ver detalle tecnico',muted,card='detail',fill=fill,accent=color,message=m}
+                            end
+                        else
+                            l[#l+1]={m.who..':',m.who=='Tu' and {131,187,255} or muted}
+                            for _,line in ipairs(chatLines(m.s,wrap)) do l[#l+1]={line,fg} end
+                        end
                         l[#l+1]={'',fg}
                     end
                     w.chatMax=math.max(0,#l-rows)
                     w.scroll=w.followChat and w.chatMax or clamp(w.scroll,0,w.chatMax)
-                    for i=0,rows-1 do local a=l[w.scroll+i+1];if a then text(a[1],x+10,top+i*14,12,a[2]) end end
+                    for i=0,rows-1 do
+                        local a=l[w.scroll+i+1];local yy=top+i*14
+                        if a then
+                            if a.card then
+                                rect(x+10,yy,cardWidth,14,a.fill)
+                                rect(x+10,yy,3,14,a.accent)
+                                if a.card=='head' then
+                                    local badge=46;local bx=x+10+cardWidth-badge-4
+                                    label(a[1],x+19,yy+1,math.max(4,math.floor((cardWidth-badge-17)/8)),a[2],11)
+                                    round(bx,yy+1,badge,12,4,a.accent)
+                                    text(a.status,bx+math.floor((badge-#a.status*6)/2),yy+2,10,{20,25,37},true)
+                                else
+                                    text(a[1],x+19,yy+1,a.card=='detail' and 10 or 12,a[2])
+                                    if a.message then
+                                        local m=a.message
+                                        w.hits[#w.hits+1]={x=x+10,y=yy,w=cardWidth,h=14,fn=function()
+                                            w.toolDetails[m]=not w.toolDetails[m];w.followChat=false;dirty=true
+                                        end}
+                                    end
+                                end
+                            else text(a[1],x+10,yy,12,a[2]) end
+                        end
+                    end
                     local sx=x+ww-36;local sh=bottom-top
                     if sh>=60 then
                         hit('^',sx,top,26,22,function() A.scroll(w,-1) end)
