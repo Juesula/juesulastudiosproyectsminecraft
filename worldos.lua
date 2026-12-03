@@ -5007,6 +5007,8 @@ return function(items, getExtras, allowed, blocked, balance, version, svc)
         function pm.releaseNative(w)
             if pm.nativeOwner~=w then return end
             pm.nativeOwner=nil
+            -- Stop the reserved application music channel even on F9, errors or forced closure.
+            if w.galaxityAudio then pcall(w.galaxityAudio.speakerChannel,8,'stop');w.galaxityAudio=nil end
             if w.fadAudio then for ch=1,3 do pcall(w.fadAudio.stop,ch) end;w.fadAudio=nil end
             for _,model in pairs(w.nativeModels or {}) do
                 if gpu.unload3DModel then pcall(gpu.unload3DModel,model) end
@@ -7289,6 +7291,60 @@ function pm.api(w)
         if w.hidden or active~=w then return false,'La aplicacion debe estar en primer plano' end
         pm.payment={owner=w,amount=amount,destination=destination,description=description,ignoreRelease=pm.down==true}; dirty=true
         local _,ok,msg=coroutine.yield('__worldos_payment'); return ok,msg
+    end
+    -- GALAXITY2_HQSPEAKER_BRIDGE_V2: bounded embedded OGG, one reserved channel,
+    -- native foreground owner only; never expose raw peripherals, URLs or arbitrary files.
+    function api.audio.galaxityMusic(action,volume,bytes)
+        if pm.nativeOwner~=w or w.closed then return false end
+        if action=='stop' then
+            if w.galaxityAudio then pcall(w.galaxityAudio.speakerChannel,8,'stop');w.galaxityAudio=nil end
+            return true
+        end
+        if type(volume)~='number' or volume~=volume or volume<0 or volume>1 then return false end
+        local now=os.epoch('utc')
+        if action=='volume' then
+            if not w.galaxityAudio then return false end
+            if w.galaxityVolumeAt and now-w.galaxityVolumeAt<100 then return false end
+            w.galaxityVolumeAt=now
+            local ok=pcall(w.galaxityAudio.speakerChannel,8,'volume',volume)
+            return ok
+        end
+        if action~='menu' and action~='battle' then return false end
+        if w.galaxityAudioAt and now-w.galaxityAudioAt<500 then return false end
+        w.galaxityAudioAt=now
+        local ok,result=pcall(function()
+            -- Compatibility with the optional previous installer: only its two named assets.
+            if bytes==nil then
+                local path='/world_data/galaxity2_audio_'..action..'.ogg'
+                if not fs.exists(path) or fs.isDir(path) or fs.getSize(path)>98304 then return false end
+                local f=assert(fs.open(path,'rb'));local good,data=pcall(f.readAll);f.close()
+                if not good then return false end;bytes=data
+            end
+            if type(bytes)~='string' or #bytes<64 or #bytes>98304 or bytes:sub(1,4)~='OggS'
+                or bytes:sub(1,512):find('\1vorbis',1,true)==nil then return false end
+            local speaker=w.galaxityAudio
+            if not speaker then
+                for _,name in ipairs(peripheral.getNames()) do
+                    local methods=peripheral.getMethods(name) or {};local play,control=false,false
+                    for _,method in ipairs(methods) do
+                        if method=='speakerPlayChannel' then play=true elseif method=='speakerChannel' then control=true end
+                    end
+                    if play and control then speaker=peripheral.wrap(name);if speaker then break end end
+                end
+            end
+            if not speaker then return false end
+            if speaker.speakerMaxOggBytes then
+                local limit=speaker.speakerMaxOggBytes()
+                if type(limit)=='number' and #bytes>limit then return false end
+            end
+            w.galaxityAudio=speaker
+            return speaker.speakerPlayChannel(8,bytes,volume,true)==true
+        end)
+        if not ok or not result then
+            if w.galaxityAudio then pcall(w.galaxityAudio.speakerChannel,8,'stop');w.galaxityAudio=nil end
+            return false
+        end
+        return true
     end
     function api.audio.note(instrument,pitch,volume)
         local valid={harp=true,bit=true,bass=true,bell=true,pling=true,hat=true,chime=true}
