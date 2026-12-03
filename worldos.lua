@@ -4542,48 +4542,25 @@ return function(items, getExtras, allowed, blocked, balance, version, svc)
                 gpu.drawText(id,s,math.floor(x),math.floor(y),c[1],c[2],c[3],font,size,style);return
             end
             s=clean(s)
-            -- DirectGPU 1.0.25 builds an ASCII-only font atlas. Keep native ASCII runs,
-            -- but render Spanish glyphs in software at the native character advance.
-            local function measure(v)
-                local ok,m=pcall(gpu.measureText,v,font,size,style)
-                if ok and type(m)=='table' and type(m.width)=='number' and m.width>0 then return m.width end
-                return math.max(1,#v*size*0.6)
-            end
-            local function native(v)
-                if v=='' then return end
-                local m=gpu.drawText(id,v,math.floor(x),math.floor(y),c[1],c[2],c[3],font,size,style)
-                x=x+(type(m)=='table' and type(m.width)=='number' and m.width>0 and m.width or measure(v))
-            end
-            local start=1
-            for i=1,#s do
-                local b=s:byte(i)
-                if b>=128 then
-                    native(s:sub(start,i-1));start=i+1
-                    local base=C.latinBase and C.latinBase[b]
-                    local rows=base and glyphs and glyphs[b-31]
-                    if not rows then native('?') else
-                        local key=font..':'..size..':'..style..':'..base
-                        local w=C.latinWidths[key]
-                        if not w then w=measure(base);if C.latinWidthCount>=256 then C.latinWidths={};C.latinWidthCount=0 end;C.latinWidths[key]=w;C.latinWidthCount=C.latinWidthCount+1 end
-                        local gh=math.max(7,size)
-                        for row=1,10 do
-                            local r=rows[row];local run=nil
-                            for col=0,5 do
-                                local lit=col<5 and math.floor(r/2^col)%2==1
-                                if lit and not run then run=col
-                                elseif not lit and run then
-                                    local x1=math.max(0,math.floor(x+run*w/6));local x2=math.min(W,math.max(x1+1,math.floor(x+col*w/6)))
-                                    local y1=math.max(0,math.floor(y+(row-1)*gh/10));local y2=math.min(H,math.max(y1+1,math.floor(y+row*gh/10)))
-                                    if x2>x1 and y2>y1 then gpu.fillRect(id,x1,y1,x2-x1,y2-y1,c[1],c[2],c[3]) end
-                                    run=nil
-                                end
-                            end
-                        end
-                        x=x+w
+            -- Use one bitmap metric for the entire mixed line. Native client and
+            -- server font advances can differ, so never splice native runs into it.
+            local cell=math.max(4,math.floor(size*0.60+0.5))
+            local gh=math.max(7,size)
+            for row=1,10 do
+                local run=nil
+                for pos=0,#s*6 do
+                    local i=math.floor(pos/6)+1;local col=pos%6
+                    local bits=glyphs and (glyphs[(s:byte(i) or 63)-31] or glyphs[32])
+                    local lit=i<=#s and col<5 and bits and math.floor(bits[row]/2^col)%2==1
+                    if lit and not run then run=pos
+                    elseif not lit and run then
+                        local x1=math.max(0,math.floor(x+run*cell/6));local x2=math.min(W,math.max(x1+1,math.floor(x+pos*cell/6)))
+                        local y1=math.max(0,math.floor(y+(row-1)*gh/10));local y2=math.min(H,math.max(y1+1,math.floor(y+row*gh/10)))
+                        if x2>x1 and y2>y1 then gpu.fillRect(id,x1,y1,x2-x1,y2-y1,c[1],c[2],c[3]) end
+                        run=nil
                     end
                 end
             end
-            native(s:sub(start))
         end
 
         local function short(s,n) s=clean(s); return #s>n and s:sub(1,n-3)..'...' or s end
