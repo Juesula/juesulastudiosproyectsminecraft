@@ -3436,7 +3436,7 @@ local function app_appstore_server()
                 print("Pega el enlace de un archivo publico de GitHub.")
                 print("Acepta github.com/.../blob/... o raw.githubusercontent.com/...")
                 io.write("\nURL: ")
-                local url=appstore_service.githubURL(read_with_home())
+                local url=appstore_service.githubURL(read()) -- Native read supports clipboard paste and long URLs.
                 if url then
                     cfg.source_type="github";cfg.source_value=url;cfg.pastebin=""
                 else
