@@ -3397,6 +3397,33 @@ function appstore_service.install(raw,stage)
     pcall(write_log,"AppStore: "..e.name.." v"..e.version.." instalada",previous and "UPDATE" or "INSTALL")
     return true,previous and "App actualizada sin reiniciar" or "App instalada correctamente"
 end
+function appstore_service.isInstalled(name)
+    if not appstore_service.validName(name) then return false end
+    local p="/apps/"..name
+    return fs.exists(p) and not fs.isDir(p)
+end
+function appstore_service.uninstall(name)
+    local ok,err=pcall(function()
+        local allowed,why=is_feature_allowed("cloud_appstore");assert(allowed,why)
+        assert(appstore_service.validName(name),"Nombre de app invalido")
+        assert(appstore_service.isInstalled(name),"La app no esta instalada")
+        local p="/apps/"..name
+        assert(not fs.isReadOnly(p),"La app es de solo lectura")
+        -- A file used by the local publisher must not be removed accidentally.
+        if HOST_STATE.appstore_enabled then
+            for _,a in ipairs(load_appstore_apps()) do
+                if a.source_type=="file" and type(a.source_value)=="string" then
+                    assert(fs.combine("",a.source_value)~=fs.combine("",p),"Retira primero la publicacion que utiliza este archivo")
+                end
+            end
+        end
+        fs.delete(p)
+        assert(not fs.exists(p),"No se pudo desinstalar la app")
+        -- Keep the purchase and source registry for free restoration.
+        pcall(write_log,"App desinstalada: "..name,"UNINSTALL")
+    end)
+    return ok,ok and "App desinstalada. Puedes reinstalarla desde la tienda." or tostring(err)
+end
 appstore_service.list=appstore_fetch_list
 appstore_service.registry=load_apps_registry
 appstore_service.online=function() return rednet.isOpen() end
@@ -9090,6 +9117,79 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             w.confirm={label=(v.r and 'Reemplazar ' or 'Instalar ')..e.name,detail=price>0 and ('Compra por $'..price..' | servidor #'..e.server) or 'Gratis. Sin reiniciar WorldOS.',fn=function() pm.store.run(w,'install',e) end}
             dirty=true
         end
+        function pm.store.showDetails(w,v)
+            w.detailEntry=v.e;w.detailPage=1;w.msg='';w.bad=false;dirty=true
+        end
+        function pm.store.uninstall(w,e)
+            if pm.storeJob or pm.updateState then return end
+            local function running()
+                for _,p in pairs(pm.processes) do
+                    if not p.done and p.path=='/apps/'..e.name then return true end
+                end
+                return false
+            end
+            if running() then w.msg='Cierra la app antes de desinstalarla';w.bad=true;dirty=true;return end
+            w.confirm={label='Desinstalar '..e.name,detail='Se borrara la app local. Conservas la compra.',fn=function()
+                if pm.storeJob or pm.updateState or running() then w.msg='Cierra la app y vuelve a intentarlo';w.bad=true;dirty=true;return end
+                local ok,msg=svc.store.uninstall(e.name);w.msg=msg;w.bad=not ok
+                if ok then refreshDesktop() end;dirty=true
+            end}
+            dirty=true
+        end
+        function pm.store.drawDetails(w,sx,y,sw,hh,label,hit,ice)
+            local e=w.detailEntry
+            local online=false
+            for _,a in ipairs(w.entries) do
+                if a.name==e.name and a.server==e.server then e=a;online=true;break end
+            end
+            w.detailEntry=e
+            local r=svc.store.registry()[e.name]
+            local state,registered=svc.store.state(e,svc.store.registry())
+            if not online and registered and state~='conflict' then state='offline' end
+            local installed=svc.store.isInstalled(e.name) and state~='conflict'
+            local footer=y+hh-45
+            hit('< Volver',sx,y+7,85,24,function() w.detailEntry=nil;w.msg='';dirty=true end,C.card)
+            round(sx,y+40,sw,72,7,C.white)
+            round(sx+10,y+50,50,50,9,C.accent)
+            text(clean(e.name):sub(1,1):upper(),sx+28,y+62,23,C.white,true)
+            label(e.name,sx+70,y+48,math.max(4,math.floor((sw-80)/11)),C.ink,true,17)
+            local source=({github='GitHub',pastebin='Pastebin',file='Archivo de red'})[e.source_type] or 'Archivo de red'
+            label('v'..(e.version~='' and e.version or '?')..' | '..source..' | #'..tostring(e.server or '?'),sx+70,y+72,math.max(4,math.floor((sw-80)/7)),C.muted,false,11)
+            local status=installed and 'INSTALADA' or registered and state~='conflict' and 'EN TU BIBLIOTECA' or 'NO INSTALADA'
+            label(status,sx+70,y+88,math.max(4,math.floor((sw-80)/7)),installed and C.green or C.muted,true,10)
+            label('Descripcion',sx,y+122,math.floor(sw/7),C.ink,true,12)
+            local description=clean(e.description~='' and e.description or 'Sin descripcion.')
+            local width=math.max(5,math.floor((sw-16)/8))
+            local lines={}
+            while #description>width do
+                local cut=description:sub(1,width):match('^.*() ')
+                if not cut or cut<2 then cut=width+1 end
+                lines[#lines+1]=description:sub(1,cut-1)
+                description=description:sub(cut):gsub('^ +','')
+            end
+            lines[#lines+1]=description
+            local top=y+139
+            local per=math.max(1,math.floor((footer-top-21)/13))
+            local pages=math.max(1,math.ceil(#lines/per));w.detailPage=clamp(w.detailPage or 1,1,pages)
+            for i=1,per do
+                local line=lines[(w.detailPage-1)*per+i]
+                if line then text(line,sx+4,top+(i-1)*13,11,C.ink) end
+            end
+            if pages>1 then
+                hit('<',sx,footer-21,24,18,function() w.detailPage=math.max(1,w.detailPage-1) end,C.card)
+                hit('>',sx+28,footer-21,24,18,function() w.detailPage=math.min(pages,w.detailPage+1) end,C.card)
+                label(w.detailPage..' / '..pages,sx+60,footer-17,12,C.muted,false,10)
+            end
+            local price=registered and state~='conflict' and 0 or e.price
+            local action=({update='Actualizar',installed='Reinstalar',restore='Restaurar',offline=installed and 'Reinstalar' or 'Restaurar',conflict='Bloqueada',older='Anterior',['local']='Reemplazar'})[state] or (price>0 and 'Comprar $'..tostring(price) or 'Instalar')
+            hit(action,sx,footer+16,math.min(140,math.floor(sw/2)),24,function()
+                pm.store.choose(w,{e=e,state=state,r=registered})
+            end,(state=='conflict' or state=='older' or pm.storeJob) and C.card or C.accent)
+            if installed then
+                hit('Desinstalar',sx+sw-115,footer+16,115,24,function() pm.store.uninstall(w,e) end,C.red)
+            end
+            label(pm.storeJob and (pm.storeJob.phase..'...') or w.msg,sx,footer,math.floor(sw/6),w.bad and C.red or C.muted,true,10)
+        end
         function pm.store.drawPublisher(w,sx,y,sw,hh,label,hit,ice)
             local apps,hosting,requests=svc.store.published()
             local busy=pm.storeJob~=nil
@@ -9181,17 +9281,19 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                 local selected=w.tab==s
                 round(x+8,b,sidebar-16,30,5,selected and C.accent or nav)
                 text(s,x+16,b+8,12,C.white,true); text(tostring(n),x+sidebar-28,b+8,11,ice)
-                w.hits[#w.hits+1]={x=x+8,y=b,w=sidebar-16,h=30,fn=function() w.tab=s; w.page=1 end}
+                w.hits[#w.hits+1]={x=x+8,y=b,w=sidebar-16,h=30,fn=function() w.tab=s; w.page=1;w.detailEntry=nil;w.msg='';w.bad=false end}
             end
             rect(x,y,ww,hh,light); rect(x,y,sidebar,hh,navy)
             round(x+12,y+12,30,30,7,C.accent); rect(x+19,y+22,16,13,C.white); rect(x+23,y+17,8,6,C.white); rect(x+25,y+19,4,4,C.accent)
             text('WORLD',x+49,y+12,14,C.white,true); text('STORE',x+49,y+29,10,ice,true)
             local rows,count=pm.store.rows(w)
             tab('Descubrir',count.all,y+60); tab('Biblioteca',count.owned,y+96); tab('Actualizar',count.updates,y+132)
-            hit('Publicar',x+8,y+hh-62,sidebar-16,24,function() w.tab='Publicar';w.msg='';w.bad=false;dirty=true end,w.tab=='Publicar' and C.accent or C.card)
+            hit('Publicar',x+8,y+hh-62,sidebar-16,24,function() w.tab='Publicar';w.detailEntry=nil;w.msg='';w.bad=false;dirty=true end,w.tab=='Publicar' and C.accent or C.card)
             text(svc.store.online() and 'RED ACTIVA' or 'SIN MODEM',x+14,y+hh-27,10,ice,true)
             if w.tab=='Publicar' then
                 pm.store.drawPublisher(w,sx,y,sw,hh,label,hit,ice)
+            elseif w.detailEntry then
+                pm.store.drawDetails(w,sx,y,sw,hh,label,hit,ice)
             else
             text(w.tab,sx,y+8,20,C.ink,true)
             label('$'..string.format('%.2f',balance()),sx+sw-94,y+15,14,C.green,true)
@@ -9210,6 +9312,7 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                 text(e.name:sub(1,1):upper(),sx+18,ry+12,17,C.white,true)
                 local room=math.floor((sw-157)/7)
                 label(e.name,sx+49,ry+4,room,C.ink,true,13)
+                w.hits[#w.hits+1]={x=sx,y=ry,w=sw-104,h=rowH-4,fn=function() pm.store.showDetails(w,v) end}
                 local version='v'..(e.version~='' and e.version or '?')..'  |  #'..tostring(e.server or '?')..(e.source_type=='github' and ' | GitHub' or '')
                 if v.state=='update' then version='v'..v.r.version..' > v'..e.version end
                 label(version,sx+49,ry+19,math.floor((sw-157)/6),C.muted,false,10)
