@@ -3211,7 +3211,7 @@ function appstore_service.normalize(app,id,label)
     if pid=="" and source=="pastebin" and type(app.source_value)=="string" then pid=app.source_value end
     if not pid:match("^[%w]+$") or #pid>64 then pid="" end
     if source=="pastebin" and pid=="" then return end
-    return {server=id,label=safe(label,50),name=app.name,pastebin=pid,description=safe(app.description,240),version=safe(app.version,32),price=price,source_type=source,source_value=github,cloud=app.cloud==true,owner=app.owner}
+    return {server=id,label=safe(label,50),name=app.name,pastebin=pid,description=safe(app.description,240),update_notes=safe(type(app.update_notes)=='string' and app.update_notes or '',600),version=safe(app.version,32),price=price,source_type=source,source_value=github,cloud=app.cloud==true,owner=app.owner}
 end
 -- Publisher management is local to this host, not a remote deletion endpoint.
 function appstore_service.published()
@@ -3234,7 +3234,9 @@ function appstore_service.publish(d)
         local price=tonumber(d.price);assert(price and price==price and price>=0 and price<=100000000,"Precio invalido")
         assert(type(d.version)=='string' and #d.version>0 and #d.version<=32 and not d.version:find("[%c|]"),"Version invalida")
         assert(type(d.description)=='string' and #d.description<=240 and not d.description:find("[%c|]"),"Descripcion invalida")
-        local e={name=d.name,version=d.version,description=d.description,price=price,source_type=d.source_type,source_value=d.source_value,pastebin=""}
+        local notes=d.update_notes or ""
+        assert(type(notes)=='string' and #notes<=600 and not notes:find("[%c|]"),"Comunicado invalido (maximo 600 caracteres)")
+        local e={name=d.name,version=d.version,description=d.description,update_notes=notes,price=price,source_type=d.source_type,source_value=d.source_value,pastebin=""}
         if e.source_type=="github" then
             e.source_value=assert(appstore_service.githubURL(e.source_value),"URL de GitHub invalida")
             local source=appstore_service.githubDownload(e.source_value)
@@ -3424,18 +3426,45 @@ function appstore_service.uninstall(name)
     end)
     return ok,ok and "App desinstalada. Puedes reinstalarla desde la tienda." or tostring(err)
 end
-appstore_service.list=appstore_fetch_list
+-- One catalog shared by manual refresh and the existing periodic update daemon.
+appstore_service.catalog={}
+appstore_service.updateEntries={}
+appstore_service.notifiedUpdates={}
+function appstore_service.pending(name)
+    local e=appstore_service.updateEntries[name]
+    if e and appstore_service.state(e,load_apps_registry())=="update" then return e end
+end
+function appstore_service.list(timeout)
+    local entries=appstore_fetch_list(timeout)
+    local registry=load_apps_registry();local pending,new={},{}
+    for _,e in ipairs(entries) do
+        if appstore_service.state(e,registry)=="update" then
+            pending[e.name]=e
+            local key=tostring(e.server)..":"..e.version
+            if appstore_service.notifiedUpdates[e.name]~=key then
+                appstore_service.notifiedUpdates[e.name]=key;new[#new+1]=e.name.." -> v"..e.version
+            end
+        end
+    end
+    appstore_service.catalog=entries;appstore_service.updateEntries=pending
+    for name in pairs(appstore_service.notifiedUpdates) do
+        local r=registry[name]
+        if not r or not appstore_service.isInstalled(name) then appstore_service.notifiedUpdates[name]=nil end
+    end
+    if #new>0 then
+        push_notification(#new==1 and ("Actualizacion: "..new[1]) or ("Actualizaciones disponibles: "..#new),colors.lime,4)
+        pcall(write_log,"Apps con actualizacion: "..table.concat(new,", "),"UPDATE")
+    end
+    os.queueEvent("worldos_store_catalog")
+    return entries
+end
 appstore_service.registry=load_apps_registry
 appstore_service.online=function() return rednet.isOpen() end
 appstore_service.compare=compare_versions
 appstore_check_updates = function()
-    if not modem_present then return end
-    local registry=load_apps_registry(); if next(registry)==nil then return end
-    local updates={}
-    for _,entry in ipairs(appstore_fetch_list(3)) do
-        if appstore_service.state(entry,registry)=="update" then updates[#updates+1]=entry.name.." -> v"..entry.version end
-    end
-    if #updates>0 then push_notification("Actualizaciones disponibles: "..#updates,colors.orange,4); write_log("Apps con actualizacion: "..table.concat(updates,", "),"UPDATE") end
+    if not modem_present or not rednet.isOpen() then return end
+    if next(load_apps_registry())==nil then return end
+    appstore_service.list(3)
 end
 
 local function app_appstore_server()
@@ -4531,6 +4560,7 @@ local function build_desktop_items()
         table.insert(items, {
             title = app,
             meta = "App", path = "/apps/" .. app,
+            updatePending = appstore_service.pending(app)~=nil,
             action = function()
                 run_external_app("/apps/" .. app, app)
             end
@@ -5047,7 +5077,7 @@ return function(items, getExtras, allowed, blocked, balance, version, svc)
             local entries,names={},{}
             for _,v in ipairs(getExtras()) do
                 if v.meta=='App' or v.meta=='Acceso directo' then
-                    entries[#entries+1]=v; names[#names+1]=v.meta..':'..v.title
+                    entries[#entries+1]=v; names[#names+1]=v.meta..':'..v.title..(v.updatePending and ':update' or '')
                 end
             end
             table.sort(entries,function(a,b) return a.title:lower()<b.title:lower() end)
@@ -9118,7 +9148,7 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             dirty=true
         end
         function pm.store.showDetails(w,v)
-            w.detailEntry=v.e;w.detailPage=1;w.msg='';w.bad=false;dirty=true
+            w.detailEntry=v.e;w.detailPage=1;w.detailNotes=v.state=='update';w.msg='';w.bad=false;dirty=true
         end
         function pm.store.uninstall(w,e)
             if pm.storeJob or pm.updateState then return end
@@ -9155,10 +9185,14 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             label(e.name,sx+70,y+48,math.max(4,math.floor((sw-80)/11)),C.ink,true,17)
             local source=({github='GitHub',pastebin='Pastebin',file='Archivo de red'})[e.source_type] or 'Archivo de red'
             label('v'..(e.version~='' and e.version or '?')..' | '..source..' | #'..tostring(e.server or '?'),sx+70,y+72,math.max(4,math.floor((sw-80)/7)),C.muted,false,11)
-            local status=installed and 'INSTALADA' or registered and state~='conflict' and 'EN TU BIBLIOTECA' or 'NO INSTALADA'
+            local status=state=='update' and 'ACTUALIZACION PENDIENTE' or installed and 'INSTALADA' or registered and state~='conflict' and 'EN TU BIBLIOTECA' or 'NO INSTALADA'
             label(status,sx+70,y+88,math.max(4,math.floor((sw-80)/7)),installed and C.green or C.muted,true,10)
-            label('Descripcion',sx,y+122,math.floor(sw/7),C.ink,true,12)
-            local description=clean(e.description~='' and e.description or 'Sin descripcion.')
+            local hasNotes=type(e.update_notes)=='string' and e.update_notes~=''
+            if hasNotes or state=='update' then
+                hit(w.detailNotes and 'Descripcion' or 'Novedades',sx+sw-103,y+7,103,24,function() w.detailNotes=not w.detailNotes;w.detailPage=1;dirty=true end,C.card)
+            end
+            label(w.detailNotes and 'Comunicado de actualizacion' or 'Descripcion',sx,y+122,math.floor(sw/7),w.detailNotes and C.green or C.ink,true,12)
+            local description=clean(w.detailNotes and (hasNotes and e.update_notes or 'El desarrollador no ha publicado un comunicado.') or (e.description~='' and e.description or 'Sin descripcion.'))
             local width=math.max(5,math.floor((sw-16)/8))
             local lines={}
             while #description>width do
@@ -9197,13 +9231,18 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             local function msg(s,bad) w.msg=s;w.bad=bad;dirty=true end
             local function edit(a)
                 if busy then return end
-                w.pubDraft={name=a and a.name or '',description=a and a.description or '',version=a and a.version or '1.0.0',price=tostring(a and a.price or 0),source_type=a and a.source_type or 'github',source_value=a and ((a.source_type=='pastebin' and a.pastebin) or a.source_value) or ''}
+                w.pubDraft={name=a and a.name or '',description=a and a.description or '',update_notes=a and a.update_notes or '',version=a and a.version or '1.0.0',price=tostring(a and a.price or 0),source_type=a and a.source_type or 'github',source_value=a and ((a.source_type=='pastebin' and a.pastebin) or a.source_value) or ''}
                 w.pubOriginal=a and a.name or nil;w.msg='';w.bad=false;dirty=true
             end
             text('Publicar apps',sx,y+8,20,C.ink,true)
             label((hosting and 'HOST ACTIVO' or 'SIN ALOJAMIENTO')..' | '..#apps..' apps | '..tostring(requests or 0)..' peticiones',sx,y+34,math.floor(sw/6),hosting and C.green or C.muted,true,10)
             local d=w.pubDraft
             if d then
+                hit('Comunicado'..((d.update_notes or '')~='' and ' *' or ''),sx+sw-110,y+7,110,24,function()
+                    if busy then return end
+                    nativeForm(w,'Comunicado de actualizacion (600 caracteres)',function(value) d.update_notes=value;dirty=true end,d.update_notes or '')
+                    form.limit=600;form.replaceOnType=true
+                end,C.card)
                 local function field(key,title,limit,x,yy,width)
                     label(title,x,yy,math.floor(width/6),C.muted,true,10)
                     local v=tostring(d[key] or '')
@@ -9316,7 +9355,8 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                 local version='v'..(e.version~='' and e.version or '?')..'  |  #'..tostring(e.server or '?')..(e.source_type=='github' and ' | GitHub' or '')
                 if v.state=='update' then version='v'..v.r.version..' > v'..e.version end
                 label(version,sx+49,ry+19,math.floor((sw-157)/6),C.muted,false,10)
-                label(e.description~='' and e.description or (e.source_type=='file' and 'Archivo de red' or e.source_type=='github' and 'GitHub' or 'Pastebin'),sx+49,ry+31,math.floor((sw-157)/6),C.muted,false,10)
+                local subtitle=v.state=='update' and 'Actualizacion pendiente' or (e.description~='' and e.description or (e.source_type=='file' and 'Archivo de red' or e.source_type=='github' and 'GitHub' or 'Pastebin'))
+                label(subtitle,sx+49,ry+31,math.floor((sw-157)/6),v.state=='update' and C.green or C.muted,v.state=='update',10)
                 local caption=({update='Actualizar',installed='Reinstalar',restore='Restaurar',offline='Reinstalar',conflict='Bloqueada',older='Anterior',['local']='Reemplazar'})[v.state] or (e.price>0 and '$'..tostring(e.price) or 'Instalar')
                 hit(caption,sx+sw-99,ry+10,92,27,function() pm.store.choose(w,v) end,(v.state=='conflict' or v.state=='older' or pm.storeJob) and C.card or C.accent)
             end
@@ -9533,6 +9573,11 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                 if item then
                     local x=10+math.floor((i-1)/nrows)*tileW; local y=51+((i-1)%nrows)*tileH
                     icon(x+27,y+2,item.meta,item.title,34)
+                    if item.updatePending then
+                        round(x+49,y-1,16,16,8,C.white)
+                        round(x+51,y+1,12,12,6,{24,166,91})
+                        text('^',x+54,y+1,10,C.white,true)
+                    end
                     text(short(item.title,14),x+4,y+39,10,C.ink,true)
                     desktop.hits[#desktop.hits+1]={x=x,y=y,w=tileW,h=tileH,item=item}
                 end
@@ -9823,6 +9868,10 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             elseif t=='worldos_launch_app' and type(e[2])=='string' then if not pm.payment then openApp({title=tostring(e[3] or fs.getName(e[2])),meta='App',path=e[2]}) end
             elseif t=='worldos_open_settings' then if not pm.payment then focus(settings) end
             elseif t=='worldos_open_bank' then if not pm.payment then nativeOpen('WorldPay Banking') end
+            elseif t=='worldos_store_catalog' then
+                refreshDesktop()
+                local w=nativeWindows.Tienda
+                if w and not pm.storeJob then w.entries=svc.store.catalog;w.loaded=true;dirty=true end
             elseif t=='worldos_notice' then dirty=true; if svc.notify() then local now=pm.motion.now(); pm.notice={title='Notificacion',message=clean(e[2]),start=now,untilTime=now+math.max(1,math.min(8,tonumber(e[3]) or 3))}; dirty=true end
             elseif t=='rednet_message' and e[4]=='WORLDOS_WORLDPAY' then pm.bank.response(e); pm.dispatch(e)
             elseif active and (active.kind=='bank' or active.kind=='store') and active.confirm and t=='key' and e[2]==keys.escape then active.confirm=nil; dirty=true
