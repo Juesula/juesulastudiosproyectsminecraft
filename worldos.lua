@@ -7784,7 +7784,59 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                 elseif tool=='open_editor' or tool=='publish_project' then local p=path(a.path,false);nativeOpen('World Studio');local w=nativeWindows['World Studio'];assert(w and active==w,'Editor no disponible');pm.studio.open(w,p);if tool=='publish_project' then local t=w.tabs and w.tabs[w.selected];assert(t and t.path==p,'No se pudo seleccionar el proyecto');pm.studio.publish(w);return 'Asistente de publicacion solicitado; confirma en World Studio' end;return 'Apertura solicitada en World Studio: '..p end
                 error('Herramienta desconocida',0)
             end
-            local function add(w,who,s) w.log[#w.log+1]={who=who,s=tostring(s):sub(1,16000)};while #w.log>50 do table.remove(w.log,1) end;w.scroll=0;dirty=true end
+            -- Local conversation transcripts; only the selected chat's context is sent.
+            local chatPath='/world_data/worldai_conversations.json'
+            local welcome='Hola. Soy WorldAI con Jake AI. Las herramientas disponibles dependen de tu plan. Los cambios requieren tu permiso. Las peticiones se envian a WorldServer y su proveedor externo de IA.'
+            local function loadChats(p)
+                local ok,v=pcall(function()
+                    if not fs.exists(p) then return nil end
+                    local f=assert(fs.open(p,'r'));local s=f.readAll();f.close()
+                    local d=textutils.unserializeJSON(s)
+                    assert(type(d)=='table' and type(d.chats)=='table' and #d.chats>0)
+                    for _,c in ipairs(d.chats) do
+                        assert(type(c)=='table' and type(c.title)=='string' and type(c.log)=='table' and type(c.history)=='table')
+                        for _,m in ipairs(c.log) do assert(type(m.who)=='string' and type(m.s)=='string') end
+                        for _,m in ipairs(c.history) do assert(type(m.request)=='string' and type(m.reply)=='string') end
+                    end
+                    return d
+                end)
+                return ok and v or nil
+            end
+            local function saveChats(w)
+                local c=w.chats[w.chatIndex];c.log=w.log;c.history=w.history;c.input=w.input
+                local ok=pcall(function()
+                    if not fs.exists('/world_data') then fs.makeDir('/world_data') end
+                    local s=textutils.serializeJSON({chats=w.chats,selected=w.chatIndex})
+                    local tmp,bak=chatPath..'.tmp',chatPath..'.bak'
+                    local f=assert(fs.open(tmp,'w'));local wrote,err=pcall(f.write,s);f.close();assert(wrote,err)
+                    if fs.exists(chatPath) then
+                        if fs.exists(bak) then fs.delete(bak) end
+                        fs.move(chatPath,bak)
+                    end
+                    fs.move(tmp,chatPath)
+                end)
+                w.chatSaveError=not ok
+            end
+            local function blankChat()
+                return {title='Nueva conversacion',log={{who='WorldAI',s=welcome}},history={},input=''}
+            end
+            local function selectChat(w,i)
+                local c=w.chats[i];if not c then return end
+                w.chatIndex=i;w.log=c.log;w.history=c.history;w.input=type(c.input)=='string' and c.input or ''
+                w.scroll=0;w.chatMax=0;w.followChat=true;w.chatList=false;dirty=true
+            end
+            function A.openChat(w,i)
+                if w.task or not w.chats[i] then return end
+                saveChats(w);selectChat(w,i);saveChats(w)
+            end
+            function A.newChat(w)
+                if w.task then return end
+                saveChats(w);w.chats[#w.chats+1]=blankChat();selectChat(w,#w.chats);saveChats(w)
+            end
+            local function add(w,who,s)
+                w.log[#w.log+1]={who=who,s=tostring(s)}
+                saveChats(w);dirty=true
+            end
             local function finish(w,s,remember) if remember and w.task then w.history[#w.history+1]={request=w.task:sub(1,2000),reply=tostring(s):sub(1,2000)};while #w.history>3 do table.remove(w.history,1) end end;w.busy=false;w.pending=nil;w.task=nil;w.results=nil;add(w,'WorldAI',s) end
             local function result(w,tool,ok,s)
                 local value=tostring(s):sub(1,A.maxText);add(w,'Sistema',tool..': '..(ok and 'OK' or 'ERROR')..' | '..(tool=='read_file' and (ok and 'Contenido compartido con IA' or value) or value))
@@ -7839,10 +7891,18 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                     elseif ok then A.answer(j.owner,a,b,c) else A.answer(j.owner,nil,tostring(a)) end
                 end;dirty=true else j.filter=a end
             end
-            function A.init(w) for _,p in ipairs({'/documents','/projects','/www'}) do if not F.exists(p) then pcall(F.makeDir,p) end end;w.log={};w.history={};w.input='';w.generation=0;w.scroll=0;w.planMsg='Consultando plan...';add(w,'WorldAI','Hola. Soy WorldAI con Jake AI. Las herramientas disponibles dependen de tu plan. Los cambios requieren tu permiso. Las peticiones se envian a WorldServer y su proveedor externo de IA.');A.refresh(w) end
+            function A.init(w)
+                for _,p in ipairs({'/documents','/projects','/www'}) do if not F.exists(p) then pcall(F.makeDir,p) end end
+                local d=loadChats(chatPath) or loadChats(chatPath..'.bak')
+                w.chats=d and d.chats or {blankChat()};w.generation=0;w.planMsg='Consultando plan...'
+                selectChat(w,clamp(math.floor(tonumber(d and d.selected) or #w.chats),1,#w.chats))
+                w.chatPage=1;A.refresh(w)
+            end
             function A.send(w)
                 if w.task or pm.aiJob or pm.studioJob then add(w,'Sistema','Hay una peticion activa. Espera o cancela.');return end
-                local s=trim(w.input);if s=='' then return end;w.input='';w.task=s;w.results={};w.steps=0;w.generation=w.generation+1;add(w,'Tu',s)
+                local s=trim(w.input);if s=='' then return end;w.input='';w.task=s;w.results={};w.steps=0;w.generation=w.generation+1;w.followChat=true
+                local c=w.chats[w.chatIndex];if c.title=='Nueva conversacion' then c.title=s:gsub('%s+',' '):sub(1,80) end
+                add(w,'Tu',s)
                 -- Product identity is a local fact, not a decision for the remote model.
                 local q=clean(s):lower():gsub('[\193\225]','a'):gsub('[\201\233]','e'):gsub('[\205\237]','i'):gsub('[\211\243]','o'):gsub('[\218\250\220\252]','u'):gsub('[\209\241]','n'):gsub('[\191\161%p]',' '):gsub('%s+',' '):gsub('^ ',''):gsub(' $','')
                 if q=='quien eres' or q=='como te llamas' or q=='quien te ha disenado' or q=='quien te diseno' or q=='quien te ha creado' or q=='quien te creo' or q=='quien te ha desarrollado' or q=='quien te desarrollo' then
@@ -7855,26 +7915,53 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
             end
             function A.key(w,e)
                 if e[1]=='key' and e[2]==keys.escape and w.task then A.cancel(w);return end
-                if e[1]=='key' and (e[2]==keys.pageUp or e[2]==keys.pageDown) then A.scroll(w,e[2]==keys.pageUp and -3 or 3);return end
-                if w.pending or w.task or w.plans then return end
+                if e[1]=='key' and (e[2]==keys.pageUp or e[2]==keys.pageDown or e[2]==keys.up or e[2]==keys.down) then
+                    local up=e[2]==keys.pageUp or e[2]==keys.up
+                    local step=(e[2]==keys.pageUp or e[2]==keys.pageDown) and 3 or 1
+                    A.scroll(w,up and -step or step);return
+                end
+                if w.pending or w.task or w.plans or w.chatList then return end
                 if e[1]=='char' or e[1]=='paste' then w.input=(w.input..e[2]):sub(1,4000)
                 elseif e[1]=='key' then if e[2]==keys.enter then A.send(w) elseif e[2]==keys.backspace then w.input=w.input:sub(1,-2) end end;dirty=true
             end
             local function lines(s,n)
                 local out={};for line in (tostring(s)..'\n'):gmatch('(.-)\n') do line=clean(line);if line=='' then out[#out+1]='' else for i=1,#line,n do out[#out+1]=line:sub(i,i+n-1) end end end;return out
             end
-            function A.scroll(w,d) if w.pending then w.reviewScroll=math.max(0,w.reviewScroll+d*3) else w.scroll=math.max(0,w.scroll-d*3) end;dirty=true end
+            function A.scroll(w,d)
+                if w.pending then w.reviewScroll=math.max(0,w.reviewScroll+d*3)
+                elseif w.plans then return
+                elseif w.chatList then w.chatPage=clamp(w.chatPage+(d<0 and -1 or 1),1,w.chatPages or 1)
+                else
+                    w.scroll=clamp(w.scroll+d*3,0,w.chatMax or 0)
+                    w.followChat=w.scroll>=(w.chatMax or 0)
+                end
+                dirty=true
+            end
+            local function chatLines(s,n)
+                local out={}
+                s=tostring(s):gsub('\r\n','\n'):gsub('\r','\n'):gsub('\t','    ')
+                for _,line in ipairs(lines(s,n)) do
+                    -- Restore UTF-8 before the Direct GPU text renderer normalizes it.
+                    out[#out+1]=line:gsub('[\128-\255]',function(c)
+                        local b=c:byte();return string.char(192+math.floor(b/64),128+b%64)
+                    end)
+                end
+                return out
+            end
             function A.draw(w)
                 local x,y,ww,hh=nativeBounds(w);local bg={20,25,37};local panel={34,42,58};local fg={230,235,246};local muted={155,169,194};local blue={91,92,190};w.hits={}
                 local function label(s,a,b,n,c,size) text(short(s,math.max(4,n)),a,b,size or 12,c or fg) end
                 local function hit(s,a,b,c,d,fn,col) round(a,b,c,d,4,col or panel);label(s,a+6,b+6,math.floor((c-12)/7),fg,11);w.hits[#w.hits+1]={x=a,y=b,w=c,h=d,fn=fn} end
-                rect(x,y,ww,hh,bg);label('WorldAI | Asistente del sistema',x+10,y+8,math.floor((ww-20)/9),fg,17);label('Jake AI / WorldServer',x+10,y+30,math.floor((ww-20)/7),muted,11)
+                rect(x,y,ww,hh,bg);label('WorldAI | Asistente del sistema',x+10,y+8,math.floor((ww-(w.task and 20 or 140))/9),fg,17);label('Jake AI / WorldServer',x+10,y+30,math.floor((ww-20)/7),muted,11)
+                if not w.task and not w.plans then
+                    hit(w.chatList and 'Volver' or 'Conversaciones',x+ww-119,y+5,109,24,function() w.chatList=not w.chatList;w.chatPage=1;dirty=true end)
+                end
                 local n=math.max(10,math.floor((ww-24)/7));local top=y+76;local bottom=y+hh-62;local rows=math.max(1,math.floor((bottom-top)/14));local l={}
                 local p=w.plan;local planName=p and p.name:upper() or 'SIN PLAN'
                 local ratio=p and (p.unlimited and 1 or math.max(0,math.min(1,1-p.used/math.max(1,p.limit)))) or 0
                 label(planName..' | '..(p and (p.unlimited and 'Ilimitado' or math.floor(ratio*100+0.5)..'% restante') or 'Sin sincronizar'),x+10,y+45,n,muted,11)
                 round(x+10,y+61,math.max(10,ww-115),7,3,panel);if ratio>0 then round(x+10,y+61,math.max(1,math.floor((ww-115)*ratio)),7,3,ratio<0.2 and {225,103,87} or {118,177,242}) end
-                if not w.task then hit(w.plans and 'Chat' or 'Planes',x+ww-96,y+40,85,27,function() w.plans=not w.plans;w.buy=nil;if w.plans then A.refresh(w) end;dirty=true end) end
+                if not w.task then hit(w.plans and 'Chat' or 'Planes',x+ww-96,y+40,85,27,function() w.plans=not w.plans;w.chatList=false;w.buy=nil;if w.plans then A.refresh(w) end;dirty=true end) end
                 if w.plans and not w.task then
                     if w.buy then
                         label('Confirmar compra '..w.buy:upper(),x+10,top,n,fg,14);label('Pago unico: '..prices[w.buy]..' monedas',x+10,top+22,n);label('Saldo: '..string.format('%.2f',balance()),x+10,top+40,n,muted)
@@ -7890,16 +7977,52 @@ publish_project {path:"/projects/foo/index.txt"} (abre el asistente de publicaci
                     end
                     return
                 end
+                if w.chatList and not w.task then
+                    label('Conversaciones guardadas',x+10,top,n,fg,14)
+                    hit('Nuevo chat',x+ww-105,top-3,95,24,function() A.newChat(w) end,blue)
+                    local rh=24;local per=math.max(1,math.floor((bottom-top-28)/rh))
+                    w.chatPages=math.max(1,math.ceil(#w.chats/per));w.chatPage=clamp(w.chatPage,1,w.chatPages)
+                    for j=1,per do
+                        local i=#w.chats-(w.chatPage-1)*per-j+1;local c=w.chats[i]
+                        if c then hit((i==w.chatIndex and '* ' or '')..c.title,x+10,top+25+(j-1)*rh,ww-20,rh-2,function() A.openChat(w,i) end,i==w.chatIndex and blue or panel) end
+                    end
+                    hit('Anterior',x+10,bottom+5,75,25,function() A.scroll(w,-1) end)
+                    hit('Siguiente',x+90,bottom+5,78,25,function() A.scroll(w,1) end)
+                    label(w.chatPage..'/'..w.chatPages,x+177,bottom+12,12,muted,11)
+                    if w.chatSaveError then label('No se pudo guardar en disco',x+10,bottom+34,n,{255,191,110},11) end
+                    return
+                end
                 if w.pending then
                     label('REVISA LA ACCION ANTES DE AUTORIZAR',x+10,top,n,{255,191,110},12);top=top+17;rows=math.max(1,rows-2);l=lines(w.pending.review:gsub('[^\32-\126\n\t]',function(c) return ('\\x%02X'):format(c:byte()) end):gsub('\t','    '),n);w.reviewScroll=math.min(w.reviewScroll,math.max(0,#l-rows))
                     for i=1,rows do if l[i+w.reviewScroll] then label(l[i+w.reviewScroll],x+10,top+(i-1)*14,n) end end
                     label('Desplaza para revisar | '..#l..' lineas',x+10,bottom-12,n,muted,10)
                     hit('Autorizar',x+10,bottom+5,95,25,function() A.approve(w) end,blue);hit('Denegar',x+110,bottom+5,88,25,function() A.cancel(w) end);hit('Subir',x+203,bottom+5,54,25,function() A.scroll(w,-1) end);hit('Bajar',x+262,bottom+5,54,25,function() A.scroll(w,1) end)
                 else
-                    for _,m in ipairs(w.log) do l[#l+1]={m.who..':',m.who=='Tu' and {131,187,255} or muted};for _,a in ipairs(lines(m.s,n)) do l[#l+1]={a,fg} end;l[#l+1]={'',fg} end
-                    w.scroll=math.min(w.scroll,math.max(0,#l-rows));local start=math.max(1,#l-rows-w.scroll+1);for i=0,rows-1 do local a=l[start+i];if a then label(a[1],x+10,top+i*14,n,a[2]) end end
+                    label(w.chats[w.chatIndex].title,x+10,top,math.max(4,n-8),muted,11)
+                    top=top+16;rows=math.max(1,math.floor((bottom-top)/14))
+                    local wrap=math.max(1,math.floor((ww-57)/12))
+                    for _,m in ipairs(w.log) do
+                        l[#l+1]={m.who..':',m.who=='Tu' and {131,187,255} or muted}
+                        for _,a in ipairs(chatLines(m.s,wrap)) do l[#l+1]={a,fg} end
+                        l[#l+1]={'',fg}
+                    end
+                    w.chatMax=math.max(0,#l-rows)
+                    w.scroll=w.followChat and w.chatMax or clamp(w.scroll,0,w.chatMax)
+                    for i=0,rows-1 do local a=l[w.scroll+i+1];if a then text(a[1],x+10,top+i*14,12,a[2]) end end
+                    local sx=x+ww-36;local sh=bottom-top
+                    if sh>=60 then
+                        hit('^',sx,top,26,22,function() A.scroll(w,-1) end)
+                        hit('v',sx,bottom-22,26,22,function() A.scroll(w,1) end)
+                        local track=sh-48;local ty=top+24;rect(sx+10,ty,6,track,panel)
+                        local thumb=math.max(5,math.floor(track*math.min(1,rows/math.max(1,#l))))
+                        rect(sx+10,ty+math.floor((track-thumb)*w.scroll/math.max(1,w.chatMax)),6,thumb,muted)
+                    elseif sh>=28 then
+                        hit('^',sx,top,26,13,function() A.scroll(w,-1) end)
+                        hit('v',sx,top+14,26,13,function() A.scroll(w,1) end)
+                    end
                     if w.task then label('Consultando WorldServer... paso '..w.steps..'/'..A.maxSteps,x+10,bottom+10,n,muted);hit('Detener',x+ww-94,bottom+30,84,24,function() A.cancel(w) end)
-                    else rect(x+10,bottom+4,ww-90,27,panel);label(w.input=='' and 'Escribe una tarea...' or w.input:sub(-math.max(4,n-13))..'_',x+15,bottom+11,n-11,w.input=='' and muted or fg);hit('Enviar',x+ww-75,bottom+4,65,27,function() A.send(w) end,blue);hit('Limpiar chat',x+10,bottom+34,108,22,function() w.log={};w.history={};dirty=true end);hit('Abrir Studio',x+123,bottom+34,106,22,function() nativeOpen('World Studio') end) end
+                    else rect(x+10,bottom+4,ww-90,27,panel);label(w.input=='' and 'Escribe una tarea...' or w.input:sub(-math.max(4,n-13))..'_',x+15,bottom+11,n-11,w.input=='' and muted or fg);hit('Enviar',x+ww-75,bottom+4,65,27,function() A.send(w) end,blue);hit('Limpiar chat',x+10,bottom+34,108,22,function() w.log={};w.history={};w.scroll=0;w.followChat=true;saveChats(w);dirty=true end);hit('Abrir Studio',x+123,bottom+34,106,22,function() nativeOpen('World Studio') end) end
+                    if w.chatSaveError then label('Error al guardar chat',x+ww-145,bottom+38,19,{255,191,110},10) end
                 end
             end
             return A
