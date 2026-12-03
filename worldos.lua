@@ -1190,63 +1190,56 @@ local function animate_panel_open(title)
 end
 
 local function worldweb_host_daemon()
+    -- Both protocols use the same confined document root. Never interpret page text as Lua.
+    local function pagePath(route)
+        if route==nil or route=='' or route=='/' then return '/www/index.txt' end
+        if type(route)~='string' or #route>120 or not route:match('^/[%w_./%-]+$') or route:find('//',1,true) or route:sub(-1)=='/' then return nil end
+        for segment in route:gmatch('[^/]+') do if segment=='.' or segment=='..' then return nil end end
+        return '/www'..route..'.txt'
+    end
+    local function readPage(route)
+        local path=pagePath(route)
+        if not path then return nil,400,'Ruta invalida' end
+        if not fs.exists(path) or fs.isDir(path) then return nil,404,'Pagina no encontrada' end
+        if fs.getSize(path)>65536 then return nil,413,'Pagina supera 64 KiB' end
+        local f=fs.open(path,'r');if not f then return nil,500,'No se pudo leer la pagina' end
+        local content=f.readAll();f.close();return content,200
+    end
+    local function domainName()
+        local p='/www/domain.txt';if not fs.exists(p) or fs.isDir(p) or fs.getSize(p)>128 then return '' end
+        local f=fs.open(p,'r');if not f then return '' end;local d=f.readAll() or '';f.close();return d:gsub('^%s+',''):gsub('%s+$','')
+    end
+    local function metadata()
+        local source=readPage('') or '';local title=source:match('@title%s+([^\r\n]+)') or source:match('#%s+([^\r\n]+)') or source:match('text%.text:%("(.-)"%)') or source:match('([^\r\n]+)') or ('world://'..os.getComputerID())
+        local desc=source:match('hero%s+[^|\r\n]+|%s*([^\r\n]+)') or ''
+        return {id=os.getComputerID(),title=title:sub(1,80),domain=domainName(),description=desc:sub(1,120),content=source:sub(1,4096),keywords={}}
+    end
     while true do
-        local ev, p1, p2, p3 = os.pullEvent()
-        if ev == "rednet_message" and HOST_STATE.web_enabled then
-            if p3 == "WORLD_WEB" and (p2 == "GET_INDEX" or (type(p2) == "table" and p2.action == "GET_INDEX")) then
-                HOST_STATE.web_requests = HOST_STATE.web_requests + 1
-                local subpage = type(p2) == "table" and p2.subpage or nil
-                local path = "/www/index.txt"
-                if subpage and subpage ~= "" then
-                    local name = subpage:gsub("^/", "")
-                    path = "/www/" .. name .. ".txt"
+        local ev,p1,p2,p3=os.pullEvent()
+        if ev=='rednet_message' and HOST_STATE.web_enabled then
+            if p3=='WORLD_WEB_V2' and type(p2)=='table' and type(p2.token)=='string' and #p2.token<=100 then
+                if p2.action=='GET' then
+                    HOST_STATE.web_requests=HOST_STATE.web_requests+1
+                    local content,status,err=readPage(p2.path)
+                    rednet.send(p1,{action='PAGE',token=p2.token,status=status,content=content,error=err},p3)
+                    pcall(write_log,'Peticion WorldWeb 2 desde ID '..p1,'WEB')
+                elseif p2.action=='RESOLVE' and type(p2.domain)=='string' then
+                    local d=domainName();if d~='' and p2.domain==d then rednet.send(p1,{action='RESOLVED',token=p2.token,domain=d,id=os.getComputerID()},p3) end
+                elseif p2.action=='SEARCH' then
+                    local m=metadata();m.action='SITE';m.token=p2.token
+                    local q=type(p2.query)=='string' and p2.query:sub(1,100):lower() or ''
+                    if q=='' or (m.title..' '..m.domain..' '..m.content..' '..m.id):lower():find(q,1,true) then rednet.send(p1,m,p3) end
                 end
-                if fs.exists(path) then
-                    local h = fs.open(path, "r")
-                    local content = h.readAll()
-                    h.close()
-                    rednet.send(p1, content, "WORLD_WEB")
-                    write_log("Petición web desde ID " .. p1, "WEB")
-                else
-                    rednet.send(p1, "Error 404: Sitio en construcción", "WORLD_WEB")
-                end
-            elseif p3 == "WORLD_WEB" and p2 == "WORLD_WEB_SEARCH" then
-                local content = ""
-                if fs.exists("/www/index.txt") then
-                    local h = fs.open("/www/index.txt", "r")
-                    content = h.readAll()
-                    h.close()
-                end
-                local title = "world://" .. os.getComputerID()
-                local keywords = {}
-                if content ~= "" then
-                    for line in content:gmatch("[^\r\n]+") do
-                        if line:match("%S") then
-                            title = string.sub(line, 1, 80)
-                            break
-                        end
-                    end
-                end
-                rednet.send(p1, {
-                    id = os.getComputerID(),
-                    title = title,
-                    keywords = keywords,
-                    content = content
-                }, "WORLD_WEB")
-            elseif p3 == "WORLD_WEB_DNS" and type(p2) == "table" then
-                local domain = ""
-                if fs.exists("/www/domain.txt") then
-                    local h = fs.open("/www/domain.txt", "r")
-                    domain = h.readAll()
-                    h.close()
-                end
-                if domain ~= "" then
-                    if p2.action == "CHECK" and p2.domain == domain then
-                        rednet.send(p1, {domain = domain, id = os.getComputerID()}, "WORLD_WEB_DNS")
-                    elseif p2.action == "RESOLVE" and p2.domain == domain then
-                        rednet.send(p1, {domain = domain, id = os.getComputerID()}, "WORLD_WEB_DNS")
-                    end
-                end
+            elseif p3=='WORLD_WEB' and (p2=='GET_INDEX' or type(p2)=='table' and p2.action=='GET_INDEX') then
+                HOST_STATE.web_requests=HOST_STATE.web_requests+1
+                local route=type(p2)=='table' and p2.subpage or nil
+                if type(route)=='string' and route~='' and route:sub(1,1)~='/' then route='/'..route end
+                local content=readPage(route)
+                rednet.send(p1,content or 'Error 404: Pagina no encontrada',p3)
+                pcall(write_log,'Peticion web desde ID '..p1,'WEB')
+            elseif p3=='WORLD_WEB' and p2=='WORLD_WEB_SEARCH' then rednet.send(p1,metadata(),p3)
+            elseif p3=='WORLD_WEB_DNS' and type(p2)=='table' and (p2.action=='CHECK' or p2.action=='RESOLVE') then
+                local d=domainName();if d~='' and p2.domain==d then rednet.send(p1,{domain=d,id=os.getComputerID()},p3) end
             end
         end
     end
@@ -1915,7 +1908,7 @@ local function app_worldai()
             if name == "" then
                 name = tostring(os.getComputerID())
             end
-            local reply = ask_ai("Genera una web estilo v0.dev usando SOLO el lenguaje WorldWeb (text./button.) y SIN Lua. Usa lineas como:\ntext.text:(\"Titulo\")\ntext.text:(\"Descripcion\").color:(\"lightBlue\")\nbutton.text:(\"Abrir\").link:(\"/inicio\")\nbutton.text:(\"Instalar\").runcommand:(\"pastebin get XXXX startup\")\nDevuelve solo las lineas del lenguaje WorldWeb.\n" .. prompt)
+            local reply = ask_ai("Genera una web WorldWeb 2.0, sin HTML, Markdown fences, ni Lua. Sintaxis: @title Nombre, @theme dark, @accent #4488ff, # Titulo, ## Seccion, texto normal, hero Titulo | Descripcion, card Titulo | Texto | /ruta, button Texto | world://123, progress 75 | Progreso, @color #ffffff, @align center, @reset. Una instruccion por linea. No uses comandos remotos. Devuelve solo el documento.\n" .. prompt)
             print("\nIA:\n" .. reply)
             if reply and not reply:find("Créditos") then
                 rednet.send(server_id, {action = "DEPLOY_WEB", name = name, content = reply, hw = load_hardware_config()}, "WORLDOS_AI")
@@ -2579,9 +2572,9 @@ local function app_web_browser()
             if action.runcommand and action.runcommand ~= "" then
                 cls()
                 header("WORLDWEB COMMAND")
-                print("\nEjecutando comando...")
-                web_run_command_line(action.runcommand)
-                print("\nComando finalizado. Presiona ENTER para volver.")
+                print("\nAccion no permitida")
+                print("Comando remoto bloqueado por seguridad.")
+                print("\nPresiona ENTER para volver.")
                 read()
                 return {type = "refresh"}
             end
@@ -2848,7 +2841,7 @@ local function app_web_server()
         print("")
         
         print(" ADMINISTRACIÓN")
-        print(" 1)  Editar contenido (index.html)")
+        print(" 1)  Editar contenido (index.txt)")
         print(" 2)  Configurar dominio")
         print(" 3)  INICIAR SERVIDOR")
         print(" 4)  Estadísticas de acceso")
@@ -2937,25 +2930,20 @@ local function app_web_server()
         elseif op == "5" then
             cls()
             header("GUÍA DE WORLDWEB")
-            print("\nLenguaje simple para crear páginas avanzadas.")
-            print("\nComandos básicos:")
-            print(' text.text:("Texto")')
-            print(' text.text:("Texto").color:("red")')
-            print(' text.text:("Texto").bg:("lightGray")')
-            print("")
-            print("Botones de navegación:")
-            print(' button.text:("Ir a tienda").link:("123")')
-            print(' button.text:("Ir a subpagina").link:("/ayuda")')
-            print("")
-            print("Botones con comando:")
-            print(' button.text:("Instalar").runcommand:("pastebin get XXXX startup")')
-            print("")
-            print("Subpaginas:")
-            print(' subpage.link:("/ayuda")')
-            print("")
-            print("Notas:")
-            print(" - Los colores aceptan nombres de ComputerCraft.")
-            print(" - Puedes combinar color y fondo en cualquier línea.")
+            print("WorldWeb 2: /www/index.txt")
+            print("@title Mi sitio")
+            print("@theme dark")
+            print("@accent #4488ff")
+            print("# Bienvenido")
+            print("Texto normal, sin comandos.")
+            print("## Una seccion")
+            print("button Ayuda | /ayuda")
+            print("card Tienda | Mis apps | world://123")
+            print("hero Portada | Descripcion")
+            print("@color #ffffff / @reset")
+            print("Crea /www/ayuda.txt para /ayuda.")
+            print("Sintaxis antigua compatible.")
+            print("Los comandos remotos se bloquean.")
             wait()
         elseif op == "6" then
             return
@@ -4575,6 +4563,7 @@ return function(items, getExtras, allowed, blocked, balance, version, svc)
         local function focus(w)
             if full and full~=w then full=nil end
             local wasHidden=w.hidden
+            if active and active~=w and active.kind=='web' then active.ctrl=false;active.edit=nil end
             if active and active~=w and (active.kind=='bank' or active.kind=='store') then active.confirm=nil end
             if active~=w and form and form.owner and form.owner~=w then form=nil end
             remove(w); windows[#windows+1]=w; w.hidden=false; active=w; if w.kind=='app' then app=w end; dirty=true
@@ -4646,7 +4635,7 @@ return function(items, getExtras, allowed, blocked, balance, version, svc)
         end
         local function fullScreen(w)
             if full then full=nil; dirty=true; return end
-            if w and (w.kind=='app' or w.kind=='files' or w.kind=='guard' or w.kind=='bank' or w.kind=='store') then full=w; focus(w); pm.motion.finish(w); dirty=true end
+            if w and (w.kind=='app' or w.kind=='files' or w.kind=='guard' or w.kind=='bank' or w.kind=='store' or w.kind=='web') then full=w; focus(w); pm.motion.finish(w); dirty=true end
         end
         local function allItems()
             local t={}
@@ -6620,6 +6609,208 @@ function pm.appHardware(w,osapi)
     end
     return p,r
 end
+-- WorldWeb 2: declarative document engine and asynchronous, scoped Rednet broker.
+pm.web=(function()
+    local web={version='2.0',protocol='WORLD_WEB_V2'}
+    local jobs,serial,legacy={},0,nil
+    local legacyQuietUntil=0
+    local function now() return os.epoch('utc')/1000 end
+    local function trim(s) return (s:gsub('^%s+',''):gsub('%s+$','')) end
+    local function safe(s,n) return tostring(s or ''):gsub('[%z\1-\31\127]',' '):sub(1,n or 500) end
+    local palette={white=0xffffff,orange=0xf28c28,magenta=0xc74eb6,lightblue=0x65b7ee,yellow=0xf3cb45,lime=0x71bc44,pink=0xe890b1,gray=0x646b75,grey=0x646b75,lightgray=0xc8ced8,lightgrey=0xc8ced8,cyan=0x239ca8,purple=0x8758c7,blue=0x185abc,brown=0x885735,green=0x24834b,red=0xc33d42,black=0x171b22}
+    local function color(s)
+        s=trim(tostring(s or '')):lower(); local h=s:match('^#(%x%x%x%x%x%x)$'); return h and tonumber(h,16) or palette[s]
+    end
+    local function parts(s)
+        local a={}; for v in (s..'|'):gmatch('(.-)|') do a[#a+1]=trim(v) end; return a
+    end
+    function web.parse(source)
+        assert(type(source)=='string' and #source<=65536,'Documento maximo 64 KiB')
+        local d={title='WorldWeb',theme='light',blocks={},version=2}; local style={}
+        local function add(kind,t,extra)
+            if #d.blocks>=300 then return end
+            local b={kind=kind,text=safe(t,1000),color=style.color,bg=style.bg,align=style.align,size=style.size,padding=style.padding}
+            for k,v in pairs(extra or {}) do b[k]=v end; d.blocks[#d.blocks+1]=b
+            if kind=='h1' and d.title=='WorldWeb' then d.title=safe(t,80) end
+        end
+        for raw in (source..'\n'):gmatch('([^\n]*)\n') do
+            local line=trim(raw); local key,val=line:match('^@([%w_]+)%s+(.+)$')
+            if key then
+                key=key:lower();val=trim(val)
+                if key=='title' then d.title=safe(val,80)
+                elseif key=='theme' then d.theme=val=='dark' and 'dark' or 'light'
+                elseif key=='background' then d.background=color(val)
+                elseif key=='accent' then d.accent=color(val)
+                elseif key=='foreground' then d.foreground=color(val)
+                elseif key=='width' then d.width=math.max(160,math.min(1000,tonumber(val) or 590))
+                elseif key=='color' then style.color=color(val)
+                elseif key=='surface' then style.bg=color(val)
+                elseif key=='size' then style.size=math.max(9,math.min(32,tonumber(val) or 13))
+                elseif key=='padding' then style.padding=math.max(2,math.min(30,tonumber(val) or 2))
+                elseif key=='align' then style.align=val=='center' and 'center' or val=='right' and 'right' or 'left'
+                elseif key=='reset' then style={} end
+            elseif line=='@reset' then style={}
+            elseif line=='' or line:match('^//') then -- optional whitespace/comments
+            elseif line=='---' then add('divider','')
+            elseif line:match('^###%s+') then add('h3',line:sub(5))
+            elseif line:match('^##%s+') then add('h2',line:sub(4))
+            elseif line:match('^#%s+') then add('h1',line:sub(3))
+            elseif line:match('^>%s*') then add('quote',line:gsub('^>%s*',''))
+            elseif line:match('^%-%s+') then add('bullet',line:sub(3))
+            else
+                local label,link=line:match('^%[([^%]]+)%]%(([^%)]+)%)$')
+                local cmd,body=line:match('^(%a+)%s+(.+)$')
+                local old=line:match('^(%w+)%s*%.')
+                if label then add('link',label,{link=safe(link,200)})
+                elseif cmd=='button' or cmd=='card' or cmd=='hero' or cmd=='progress' or cmd=='space' or cmd=='badge' or cmd=='code' then
+                    local a=parts(body)
+                    if cmd=='badge' or cmd=='code' then add(cmd,body)
+                    elseif cmd=='button' then add('button',a[1],{link=safe(a[2],200)})
+                    elseif cmd=='card' then add('card',a[1],{detail=safe(a[2],800),link=safe(a[3],200)})
+                    elseif cmd=='hero' then add('hero',a[1],{detail=safe(a[2],800)})
+                    elseif cmd=='progress' then add('progress',a[2] or '',{value=math.max(0,math.min(100,tonumber(a[1]) or 0))})
+                    else add('space','',{height=math.max(4,math.min(64,tonumber(a[1]) or 12))}) end
+                elseif old=='text' or old=='button' or old=='subpage' then
+                    local a={};for k,v in line:gmatch('([%w_]+)%s*:%((.-)%)') do a[k:lower()]=trim(v):gsub('^"(.*)"$','%1'):gsub("^'(.*)'$",'%1') end
+                    if old=='text' then add('p',a.text or line,{color=color(a.color),bg=color(a.bg)})
+                    elseif old=='button' then add('button',a.text or 'Enlace',{link=safe(a.link,200),blocked=a.runcommand~=nil and not a.link,color=color(a.color),bg=color(a.bg)}) end
+                else add('p',line) end
+            end
+        end
+        return d
+    end
+    function web.address(value,base)
+        if type(value)~='string' then return nil,'Direccion invalida' end
+        value=trim(value);if #value>200 or value=='' then return nil,'Direccion invalida' end
+        if value=='world://home' or value=='world://bookmarks' or value=='world://guide' then return {url=value,home=true} end
+        if value:sub(1,1)=='/' then
+            if not base then return nil,'Enlace relativo sin pagina' end
+            local host=base:match('^world://([^/]+)');if not host then return nil,'Direccion base invalida' end
+            value=host..value
+        else value=value:gsub('^world://','') end
+        local host,path=value:match('^([^/]+)(.*)$');if not host or #host>64 or not host:match('^[%w_%.%-]+$') or host:find('..',1,true) then return nil,'Dominio invalido' end
+        if (host=='home' or host=='bookmarks' or host=='guide') and path=='' then return {url='world://'..host,home=true} end
+        if path=='/' then path='' end
+        if path~='' then
+            if #path>120 or not path:match('^/[%w_./%-]+$') or path:find('//',1,true) or path:sub(-1)=='/' then return nil,'Ruta invalida' end
+            for seg in path:gmatch('[^/]+') do if seg=='.' or seg=='..' then return nil,'Ruta invalida' end end
+        end
+        local id=host:match('^%d+$') and tonumber(host) or nil
+        if id and (id>2147483647 or id<0) then return nil,'ID invalido' end
+        return {url='world://'..host..path,host=host,path=path,id=id}
+    end
+    function web.resolve(link,base) local a,e=web.address(link,base);return a and a.url or nil,e end
+    local function wrap(s,n)
+        local out,line={},'';n=math.max(1,n)
+        for word in tostring(s or ''):gmatch('%S+') do
+            while #word>n do if line~='' then out[#out+1]=line;line='' end;out[#out+1]=word:sub(1,n);word=word:sub(n+1) end
+            if #line+#word+(line~='' and 1 or 0)>n then out[#out+1]=line;line=word else line=line..(line~='' and ' ' or '')..word end
+        end
+        if line~='' or #out==0 then out[#out+1]=line end;return out
+    end
+    function web.layout(d,width)
+        assert(type(d)=='table' and type(d.blocks)=='table','Documento invalido'); width=math.max(80,math.min(1600,tonumber(width) or 320))
+        local out,y={},0
+        for i=1,math.min(300,#d.blocks) do
+            local b=d.blocks[i];local k=b.kind;local size=({h1=25,h2=19,h3=15,hero=26,card=16,button=13,link=13,badge=12,code=12})[k] or 13
+            size=b.size or size
+            local pad=({hero=15,card=12,button=10,quote=10,progress=10,badge=7,code=10})[k] or 2
+            pad=b.padding or pad
+            local n=math.max(1,math.floor((width-2*pad-12)/(size*0.64)))
+            local lines=wrap((k=='bullet' and '- ' or '')..(b.text or ''),n);local detail=b.detail and wrap(b.detail,math.max(1,math.floor((width-2*pad-12)/8))) or {}
+            local h=2*pad+#lines*(size+4)+#detail*17+(#detail>0 and 5 or 0)
+            if k=='divider' then h=12 elseif k=='space' then h=b.height or 12 elseif k=='progress' then h=h+14 end
+            out[#out+1]={block=b,y=y,h=h,size=size,pad=pad,lines=lines,detail=detail}; y=y+h+7
+        end
+        return out,y
+    end
+    local function online()
+        for _,name in ipairs(peripheral.getNames()) do
+            local ok,typ=pcall(peripheral.getType,name)
+            if ok and typ=='modem' then if not rednet.isOpen(name) then pcall(rednet.open,name) end;if rednet.isOpen(name) then return true end end
+        end
+        return false
+    end
+    local function send(id,msg,proto) local ok,r=pcall(rednet.send,id,msg,proto);return ok and r~=false end
+    local function cast(msg,proto) local ok,r=pcall(rednet.broadcast,msg,proto);return ok and r~=false end
+    local function finish(j,ok,data)
+        j.state=ok and 'done' or 'error';j.result=data;j.completed=now();if legacy==j then legacy=nil;legacyQuietUntil=now()+0.35 end
+    end
+    local function get(j,id)
+        j.id=id;j.phase='get';j.sentLegacy=false;j.fallbackAt=now()+1.1;j.deadline=now()+5
+        send(id,{action='GET',token=j.token,path=j.address.path},web.protocol)
+    end
+    local function addSite(j,id,msg)
+        if type(id)~='number' or id<0 or id%1~=0 or type(msg)~='table' then return end
+        local title=safe(msg.title or ('Sitio '..id),80);local domain=type(msg.domain)=='string' and msg.domain or ''
+        local url=web.resolve('world://'..(domain~='' and domain or tostring(id))) or ('world://'..id)
+        local content=type(msg.content)=='string' and msg.content:sub(1,4096) or ''
+        local q=j.query:lower();local hay=(title..' '..domain..' '..content..' '..tostring(id)):lower()
+        if q~='' and not hay:find(q,1,true) then return end
+        if not j.sites[id] and j.count>=40 then return end
+        if not j.sites[id] then j.count=j.count+1 end
+        j.sites[id]={id=id,title=title,url=url,description=safe(msg.description or '',120)}
+    end
+    local function make(owner,kind,value)
+        local count,own=0,0;for _,j in pairs(jobs) do count=count+1;if j.owner==owner then own=own+1 end end
+        if count>=48 or own>=12 then return nil,'Demasiadas solicitudes' end
+        serial=serial+1;local token=tostring(os.getComputerID())..':'..tostring(math.floor(now()*1000))..':'..serial
+        local j={token=token,owner=owner,state='loading',kind=kind,started=now()};jobs[token]=j
+        if kind=='search' then j.query=safe(value,100);j.sites={};j.count=0;j.phase='search';j.deadline=now()+2.8;j.fallbackAt=now()+0.7
+        else local a,err=web.address(value);if not a or a.home then finish(j,false,err or 'Pagina local');return token end;j.address=a end
+        if not online() then finish(j,false,'No hay modem disponible');return token end
+        if kind=='search' then cast({action='SEARCH',token=token,query=j.query},web.protocol)
+        elseif j.address.id then get(j,j.address.id)
+        else j.phase='dns';j.deadline=now()+4;j.fallbackAt=now()+0.9;cast({action='RESOLVE',token=token,domain=j.address.host},web.protocol) end
+        return token
+    end
+    function web.request(owner,url) return make(owner,'get',url) end
+    function web.search(owner,q) return make(owner,'search',q or '') end
+    function web.cancel(owner,token) local j=jobs[token];if j and j.owner==owner then if legacy==j then legacy=nil;legacyQuietUntil=now()+0.35 end;jobs[token]=nil;return true end;return false end
+    function web.poll(owner,token)
+        local j=jobs[token];if not j or j.owner~=owner then return 'error','Peticion no disponible' end
+        if j.state=='loading' then return 'loading' end
+        local s,r=j.state,j.result;web.cancel(owner,token);return s,r
+    end
+    function web.event(e)
+        if e[1]~='rednet_message' then return end
+        local sender,m,p=e[2],e[3],e[4]
+        if type(sender)~='number' or sender<0 or sender>2147483647 or sender%1~=0 then return end
+        if p==web.protocol and type(m)=='table' and type(m.token)=='string' then
+            local j=jobs[m.token];if not j or j.state~='loading' then return end
+            if j.phase=='dns' and m.action=='RESOLVED' and m.domain==j.address.host and m.id==sender then get(j,sender)
+            elseif j.phase=='get' and m.action=='PAGE' and sender==j.id then
+                if m.status==200 and type(m.content)=='string' and #m.content<=65536 then finish(j,true,{url=j.address.url,source=m.content,server=sender})
+                else finish(j,false,'HTTP '..safe(m.status or '404',10)..': '..safe(m.error or 'Pagina no disponible',120)) end
+            elseif j.phase=='search' and m.action=='SITE' then addSite(j,sender,m) end
+        elseif p=='WORLD_WEB_DNS' and type(m)=='table' then
+            for _,j in pairs(jobs) do if j.state=='loading' and j.phase=='dns' and j.sentLegacy and m.domain==j.address.host and m.id==sender then get(j,sender) end end
+        elseif p=='WORLD_WEB' then
+            if type(m)=='table' then for _,j in pairs(jobs) do if j.state=='loading' and j.phase=='search' and j.sentLegacy then addSite(j,sender,m) end end
+            elseif type(m)=='string' and legacy and legacy.state=='loading' and legacy.id==sender then
+                local j=legacy;if #m>65536 then finish(j,false,'Pagina demasiado grande') elseif m:match('^Error 404') then finish(j,false,'404: Pagina no encontrada') else finish(j,true,{url=j.address.url,source=m,server=sender}) end
+            end
+        end
+    end
+    function web.tick()
+        local t=now()
+        for token,j in pairs(jobs) do
+            if j.owner.closed or j.owner.done or (j.completed and t-j.completed>30) then web.cancel(j.owner,token)
+            elseif j.state=='loading' then
+                if t>=j.deadline then
+                    if j.phase=='search' then local a={};for _,s in pairs(j.sites) do a[#a+1]=s end;table.sort(a,function(a,b)return a.title:lower()<b.title:lower() end);finish(j,true,a)
+                    else finish(j,false,j.phase=='dns' and 'Dominio no encontrado' or 'Servidor sin respuesta') end
+                elseif t>=j.fallbackAt and not j.sentLegacy then
+                    if j.phase=='search' then j.sentLegacy=true;cast('WORLD_WEB_SEARCH','WORLD_WEB')
+                    elseif j.phase=='dns' then j.sentLegacy=true;cast({action='RESOLVE',domain=j.address.host},'WORLD_WEB_DNS')
+                    elseif not legacy and t>=legacyQuietUntil then j.sentLegacy=true;legacy=j;send(j.id,{action='GET_INDEX',subpage=j.address.path},'WORLD_WEB') end
+                end
+            end
+        end
+    end
+    return web
+end)()
+
 function pm.api(w)
     local function copy(t) local r={} for k,v in pairs(t or {}) do r[k]=v end return r end
     local function str(v,n) assert(type(v)=='string','Se esperaba texto'); return v:sub(1,n) end
@@ -6871,7 +7062,18 @@ function pm.api(w)
     function dungeon.audioTick() gameAudio().tick() end
     function dungeon.audioStatus() return gameAudio().status() end
     function dungeon.stopAudio(ch) gameOwn();num(ch,1,3);if w.fadAudio then w.fadAudio.stop(ch) end end
+    local webapi={version=pm.web.version,parse=pm.web.parse,layout=pm.web.layout,resolve=pm.web.resolve}
+    function webapi.request(url) local ok,reason=allowed('web_browser');if not ok then return nil,reason end;return pm.web.request(w,url) end
+    function webapi.search(query) local ok,reason=allowed('web_browser');if not ok then return nil,reason end;return pm.web.search(w,query) end
+    function webapi.poll(token) return pm.web.poll(w,token) end
+    function webapi.cancel(token) return pm.web.cancel(w,token) end
+    function webapi.fetch(url)
+        local token,why=webapi.request(url);if not token then return nil,why end
+        while true do local state,result=webapi.poll(token);if state=='done' then return result elseif state=='error' then return nil,result end;sleepApp(0.05) end
+    end
+    api.web=webapi;env.WorldWeb=webapi
     env.require=function(name)
+        if name=='WorldWeb' then return webapi end
         if (name=='WorldDungeon' or name=='WorldDungeons') and pm.dungeonPath(w) then return dungeon end
         if name=='WorldGPU' then return native end
         if name=='WorldOS' then return api elseif name=='WorldTorUI' then return ui elseif name=='WorldPay' then return api.pay end
@@ -6888,6 +7090,7 @@ end
             launcher.hidden=true; dirty=true
             if item.meta~='App' and item.meta~='Acceso directo' then
                 if item.title=='Configuracion' then focus(settings); return end
+                if item.title=='WorldWeb' then nativeOpen('WorldWeb'); return end
                 if item.title=='Archivos' or item.title=='Antivirus' or item.title=='Procesos' or item.title=='WorldPay Banking' or item.title=='Tienda' then nativeOpen(item.title); return end
             end
             if pm.storeJob and pm.storeJob.path and item.path==pm.storeJob.path then status='App en actualizacion'; return end
@@ -7234,6 +7437,215 @@ end
         local function nativeForm(w,label,fn,value)
             form={owner=w,label=label,value=value or '',callback=fn,mask=false}; dirty=true
         end
+        -- WorldWeb Neo: native DirectGPU browser; all tabs have independent documents and history.
+        function pm.web.newTab(w,url)
+            if #w.tabs>=8 then w.note='Limite: 8 pestanas';dirty=true;return end
+            local t={url='world://home',title='Nueva pestana',history={'world://home'},index=1,scroll=0,state='home'}
+            w.tabs[#w.tabs+1]=t;w.selected=#w.tabs;w.edit=nil;w.note='';dirty=true
+            if url then pm.web.go(w,t,url) end
+        end
+        function pm.web.current(w) return w.tabs[w.selected] end
+        function pm.web.closeTab(w,i)
+            local t=w.tabs[i];if t.job then pm.web.cancel(w,t.job) end
+            table.remove(w.tabs,i);if #w.tabs==0 then pm.web.newTab(w) else if i<w.selected then w.selected=w.selected-1 end;w.selected=clamp(w.selected,1,#w.tabs) end
+            w.edit=nil;dirty=true
+        end
+        function pm.web.go(w,t,value,history,search)
+            if t.job then pm.web.cancel(w,t.job);t.job=nil end
+            w.edit=nil;w.menu=false;w.note='';t.scroll=0;t.doc=nil;t.results=nil;t.error=nil;t.maxScroll=0
+            local url,err
+            if search then url='search:'..value:sub(1,100)
+            elseif value:sub(1,7)=='search:' then search=true;value=value:sub(8);url='search:'..value
+            else url,err=pm.web.resolve(value,t.url) end
+            if not url then t.state='error';t.error=err;t.title='Error';dirty=true;return end
+            if history~=false and t.history[t.index]~=url then
+                for i=#t.history,t.index+1,-1 do t.history[i]=nil end
+                t.history[#t.history+1]=url;if #t.history>64 then table.remove(t.history,1) end;t.index=#t.history
+            end
+            t.url=url;t.title=search and 'Buscar: '..value or url:gsub('^world://','');t.state='loading'
+            if url=='world://home' then t.state='home';t.title='Nueva pestana'
+            elseif url=='world://bookmarks' then t.state='bookmarks';t.title='Marcadores'
+            elseif url=='world://guide' then t.state='page';t.title='Guia WorldWeb';t.doc=pm.web.parse('@title Guia WorldWeb\n# Crea tu propia web\nEscribe texto normal en /www/index.txt.\n## Titulos y enlaces\nUsa # para titulos, ## para secciones.\nbutton Abrir sitio | world://123\ncard Tarjeta | Texto descriptivo | /ayuda\n@theme dark o light, @accent #3565ff, @color #ffffff, @align center.\nUsa @size, @padding, @surface, @reset para personalizar bloques.\nLas webs antiguas siguen siendo compatibles.')
+            elseif search then t.job,err=pm.web.search(w,value)
+            else t.job,err=pm.web.request(w,url) end
+            if t.state=='loading' and not t.job then t.state='error';t.error=err end
+            dirty=true
+        end
+        function pm.web.history(w,dir)
+            local t=pm.web.current(w);local i=t.index+dir;if i<1 or i>#t.history then return end
+            t.index=i;pm.web.go(w,t,t.history[i],false)
+        end
+        function pm.web.submit(w,value,forceSearch)
+            value=value:gsub('^%s+',''):gsub('%s+$','');if value=='' then return end
+            local t=pm.web.current(w)
+            local isAddress=value:match('^world://') or value:match('^%d+$') or value:match('^%d+/') or value:match('^/') or value:find('.',1,true)
+            if not forceSearch and not isAddress and value:match('^[%w_%-]+$') then isAddress=true end
+            pm.web.go(w,t,value,true,forceSearch or not isAddress)
+        end
+        function pm.web.browserTick(w)
+            if not w then return end
+            for _,t in ipairs(w.tabs) do if t.job then
+                local state,r=pm.web.poll(w,t.job)
+                if state~='loading' then
+                    t.job=nil
+                    if state=='error' then t.state='error';t.error=r;t.title='Error'
+                    elseif t.url:sub(1,7)=='search:' then t.state='results';t.results=r;t.title='Resultados'
+                    else local ok,d=pcall(pm.web.parse,r.source);if ok then t.state='page';t.doc=d;t.title=d.title=='WorldWeb' and t.url:gsub('^world://','') or d.title else t.state='error';t.error=tostring(d);t.title='Error' end end
+                    if not w.hidden then dirty=true end
+                elseif not w.hidden and t==pm.web.current(w) then dirty=true end
+            end end
+        end
+        function pm.web.loadBookmarks()
+            local p='/world_data/worldweb_bookmarks.json';if not fs.exists(p) then return {} end
+            local f=fs.open(p,'r');if not f then return {} end;local s=f.readAll();f.close()
+            local ok,a=pcall(textutils.unserializeJSON,s);local out={}
+            if ok and type(a)=='table' then for i=1,math.min(24,#a) do local v=a[i];if type(v)=='table' and type(v.title)=='string' and type(v.url)=='string' and pm.web.resolve(v.url) then out[#out+1]={url=v.url,title=v.title:sub(1,80)} end end end
+            return out
+        end
+        function pm.web.bookmark(w)
+            local t=pm.web.current(w);if t.url=='world://home' or t.url=='world://bookmarks' or t.url=='world://guide' or t.url:sub(1,7)=='search:' then return end
+            for i,v in ipairs(w.bookmarks) do if v.url==t.url then table.remove(w.bookmarks,i);w.note='Marcador eliminado';return pm.web.saveBookmarks(w) end end
+            if #w.bookmarks>=24 then w.note='Limite de 24 marcadores';return end
+            w.bookmarks[#w.bookmarks+1]={title=t.title,url=t.url};w.note='Marcador guardado';pm.web.saveBookmarks(w)
+        end
+        function pm.web.saveBookmarks(w)
+            local ok=pcall(function() local f=assert(fs.open('/world_data/worldweb_bookmarks.json','w'));f.write(textutils.serializeJSON(w.bookmarks));f.close() end)
+            if not ok then w.note='No se pudo guardar el marcador' end;dirty=true
+        end
+        function pm.web.key(w,e)
+            local t,k=e[1],e[2]
+            if t=='key_up' and (k==keys.leftCtrl or k==keys.rightCtrl) then w.ctrl=false;return end
+            if t=='key' then
+                if k==keys.leftCtrl or k==keys.rightCtrl then w.ctrl=true;return end
+                if w.ctrl and not e[3] then
+                    if k==keys.t then pm.web.newTab(w);return
+                    elseif k==keys.w then pm.web.closeTab(w,w.selected);return
+                    elseif k==keys.l then w.edit={value='',search=false};dirty=true;return
+                    elseif k==keys.r then local a=pm.web.current(w);pm.web.go(w,a,a.url,false);return
+                    elseif k==keys.d then pm.web.bookmark(w);return
+                    elseif k==keys.tab then w.selected=w.selected%#w.tabs+1;w.edit=nil;dirty=true;return end
+                end
+                if w.edit then
+                    if k==keys.enter then local f=w.edit;w.edit=nil;pm.web.submit(w,f.value,f.search)
+                    elseif k==keys.escape then w.edit=nil
+                    elseif k==keys.backspace then if w.edit.selectAll then w.edit.value='';w.edit.selectAll=false else w.edit.value=w.edit.value:sub(1,-2) end end
+                    dirty=true;return
+                end
+                if k==keys.pageDown or k==keys.pageUp or k==keys.down or k==keys.up then
+                    local a=pm.web.current(w);local n=(k==keys.pageDown or k==keys.pageUp) and 140 or 28
+                    a.scroll=clamp(a.scroll+((k==keys.pageUp or k==keys.up) and -n or n),0,a.maxScroll or 0);dirty=true
+                end
+            elseif w.edit and (t=='paste' or (t=='char' and not w.ctrl)) then if w.edit.selectAll then w.edit.value='';w.edit.selectAll=false end;w.edit.value=(w.edit.value..clean(k)):sub(1,200);dirty=true end
+        end
+        function pm.web.draw(w)
+            local x,y,ww,hh=nativeBounds(w);w.hits={}
+            local tab=pm.web.current(w);local chrome={218,226,238};local bg={248,250,253};local subtle={234,239,247};local ink={28,40,58};local muted={93,109,133};local accent={26,102,210}
+            local function rgb(n,default) if type(n)~='number' then return default end;return {math.floor(n/65536)%256,math.floor(n/256)%256,n%256} end
+            local function label(s,a,b,max,size,c,bold) local n=math.max(1,math.floor(max/((size or 12)*0.63)));s=clean(s);if #s>n then s=n>3 and s:sub(1,n-3)..'...' or s:sub(1,n) end;text(s,a,b,size or 12,c or ink,bold) end
+            local function hit(a,b,c,d,fn) if c>0 and d>0 then w.hits[#w.hits+1]={x=a,y=b,w=c,h=d,fn=fn} end end
+            local function pill(s,a,b,c,d,fn,col,fg)
+                round(a,b,c,d,5,col or subtle);label(s,a+7,b+math.floor((d-13)/2),c-12,12,fg or ink,true);if fn then hit(a,b,c,d,fn) end
+            end
+            rect(x,y,ww,hh,bg);rect(x,y,ww,30,chrome)
+            local tw=math.min(150,math.floor((ww-43)/#w.tabs))
+            for i,t in ipairs(w.tabs) do
+                local tx=x+5+(i-1)*tw;round(tx,y+4,tw-3,26,6,i==w.selected and bg or subtle)
+                rect(tx+6,y+14,6,6,t.state=='loading' and C.green or accent)
+                label(t.title,tx+17,y+11,tw-38,11,ink,i==w.selected)
+                label('x',tx+tw-20,y+10,13,12,muted,true)
+                hit(tx,y+4,tw-24,26,function() w.selected=i;w.edit=nil;w.ctrl=false end)
+                hit(tx+tw-24,y+4,21,26,function() pm.web.closeTab(w,i) end)
+            end
+            pill('+',x+5+#w.tabs*tw,y+4,28,25,function() pm.web.newTab(w) end,chrome)
+            pill('<',x+7,y+35,26,26,function() pm.web.history(w,-1) end,subtle,tab.index>1 and ink or muted)
+            pill('>',x+36,y+35,26,26,function() pm.web.history(w,1) end,subtle,tab.index<#tab.history and ink or muted)
+            pill('R',x+65,y+35,26,26,function() pm.web.go(w,tab,tab.url,false) end)
+            pill('H',x+94,y+35,26,26,function() pm.web.go(w,tab,'world://home') end)
+            local aw=ww-195
+            round(x+126,y+34,aw,28,12,{229,236,246});label(w.edit and not w.edit.search and (w.edit.value:sub(-math.floor((aw-30)/7))..'_') or tab.url,x+139,y+42,aw-25,12,ink)
+            hit(x+126,y+34,aw,28,function() w.edit={value=tab.url=='world://home' and '' or tab.url,search=false,selectAll=true};w.ctrl=false end)
+            pill('*',x+ww-63,y+35,25,26,function() pm.web.bookmark(w) end)
+            pill('...',x+ww-34,y+35,27,26,function() w.menu=not w.menu;w.edit=nil end)
+            local py=y+68;local ph=hh-87
+            rect(x,py-1,ww,1,chrome)
+            if tab.state=='loading' then
+                local f=(os.epoch('utc')%1000)/1000;rect(x+math.floor((ww-84)*f),py-2,84,3,accent)
+                label('Conectando a WorldWeb...',x+24,py+35,ww-48,20,ink,true);label('Puedes seguir usando las otras pestanas.',x+24,py+65,ww-48,12,muted)
+            elseif tab.state=='home' then
+                local cx=x+ww/2;local compact=ph<192;local top=py+(compact and 4 or 13);local boxw=math.min(430,ww-40)
+                logo(math.floor(cx-15),top,30);label('WorldWeb',math.floor(cx-53),top+35,120,21,ink,true)
+                local sy=top+57;round(math.floor(cx-boxw/2),sy,boxw,32,12,C.white);rect(math.floor(cx-boxw/2)+12,sy+30,boxw-24,1,chrome)
+                label(w.edit and w.edit.search and (w.edit.value..'_') or 'Buscar sitios de la red WorldWeb',math.floor(cx-boxw/2)+12,sy+10,boxw-96,13,muted)
+                hit(math.floor(cx-boxw/2),sy,boxw-76,32,function() w.edit={value='',search=true};w.ctrl=false end)
+                pill('Buscar',math.floor(cx+boxw/2)-72,sy+4,68,24,function() if w.edit and w.edit.search then pm.web.submit(w,w.edit.value,true) else pm.web.go(w,tab,'',true,true) end end,accent,C.white)
+                local qy=sy+39
+                pill('Explorar red',x+18,qy,112,25,function() pm.web.go(w,tab,'',true,true) end)
+                pill('Hosting',x+136,qy,90,25,function() openApp({title='WorldWeb Hosting',meta='Sistema',feature='web_host',action=svc.webHost}) end)
+                pill('Guia',x+232,qy,65,25,function() pm.web.go(w,tab,'world://guide') end)
+                pill('Marcadores',x+303,qy,104,25,function() pm.web.go(w,tab,'world://bookmarks') end)
+                if not compact then
+                    local by=qy+34;label('Accesos guardados',x+18,by,ww-40,13,ink,true)
+                    local max=math.min(#w.bookmarks,math.floor((ww-36)/112))
+                    for i=1,max do local b=w.bookmarks[i];pill(b.title,x+18+(i-1)*112,by+19,106,23,function() pm.web.go(w,tab,b.url) end,C.white) end
+                    if max==0 then label('Pulsa * para guardar una pagina.',x+18,by+19,ww-36,11,muted) end
+                end
+                tab.maxScroll=0
+            elseif tab.state=='error' then
+                round(x+20,py+15,ww-40,math.min(ph-20,115),8,C.white);label('No se pudo abrir la pagina',x+34,py+28,ww-68,20,ink,true)
+                label(tab.error or 'Error de conexion',x+34,py+60,ww-68,13,C.red);pill('Reintentar',x+34,py+86,110,25,function() pm.web.go(w,tab,tab.url,false) end,accent,C.white)
+            else
+                local doc=tab.doc
+                if tab.state=='bookmarks' then
+                    doc={title='Marcadores',blocks={{kind='h1',text='Tus marcadores'},{kind='p',text='Pulsa * en cualquier sitio para guardar o quitar un marcador.'}}};for _,b in ipairs(w.bookmarks) do doc.blocks[#doc.blocks+1]={kind='card',text=b.title,detail=b.url,link=b.url} end
+                elseif tab.state=='results' then
+                    doc={title='Resultados',blocks={{kind='h1',text='Explorar WorldWeb'},{kind='p',text=#tab.results..' sitios encontrados en la red local.'}}}
+                    for _,s in ipairs(tab.results) do doc.blocks[#doc.blocks+1]={kind='card',text=s.title,detail=s.url..(s.description~='' and (' | '..s.description) or ''),link=s.url} end
+                    if #tab.results==0 then doc.blocks[#doc.blocks+1]={kind='quote',text='No se encontraron sitios activos. Prueba otro termino o un ID.'} end
+                end
+                if doc then
+                    local dark=doc.theme=='dark';local pagebg=rgb(doc.background,dark and {18,23,33} or C.white);local foreground=rgb(doc.foreground,dark and {230,237,248} or ink);local a=rgb(doc.accent,accent);local surface=dark and {38,47,63} or subtle
+                    rect(x,py,ww,ph,pagebg)
+                    local margin=math.max(14,math.floor((ww-(doc.width or 590))/2));local px=x+margin;local pw=ww-margin*2-10
+                    if tab.layoutDoc~=doc or tab.layoutWidth~=pw then tab.layout,tab.total=pm.web.layout(doc,pw);tab.layoutDoc=doc;tab.layoutWidth=pw end
+                    local rows,total=tab.layout,tab.total;tab.maxScroll=math.max(0,total-ph+22);tab.scroll=clamp(tab.scroll,0,tab.maxScroll)
+                    local bottom=py+ph;local function blockRect(xx,yy,wide,height,col) local t=math.max(py,yy);local b=math.min(bottom,yy+height);if b>t then rect(xx,t,wide,b-t,col) end end
+                    local function line(s,xx,yy,size,c,bold,align)
+                        if yy<py or yy+size+4>bottom then return end
+                        local est=#s*size*.61;if align=='center' then xx=px+math.max(8,(pw-est)/2) elseif align=='right' then xx=px+math.max(8,pw-est-10) end
+                        label(s,xx,yy,px+pw-xx-5,size,c,bold)
+                    end
+                    for _,r in ipairs(rows) do
+                        local yy=py+10+r.y-tab.scroll;local b=r.block;local k=b.kind
+                        if yy+r.h>py and yy<bottom then
+                            local fg=rgb(b.color,foreground);local fill=rgb(b.bg,(k=='hero' or k=='button') and a or (k=='card' or k=='quote' or k=='progress' or k=='badge' or k=='code') and surface or nil)
+                            if fill then blockRect(px,yy,pw,r.h,fill) end
+                            if (k=='hero' or k=='button') and not b.color then fg=C.white end
+                            if k=='divider' then blockRect(px,yy+5,pw,1,chrome)
+                            elseif k~='space' then
+                                if k=='quote' then blockRect(px,yy,3,r.h,a) end
+                                local ly=yy+r.pad;local tx=px+r.pad+4
+                                for _,s in ipairs(r.lines) do line(s,tx,ly,r.size,k=='link' and a or fg,k~='p' and k~='bullet' and k~='quote',b.align);ly=ly+r.size+4 end
+                                if #r.detail>0 then ly=ly+5;for _,s in ipairs(r.detail) do line(s,tx,ly,13,fg,false,b.align);ly=ly+17 end end
+                                if k=='progress' then blockRect(px+10,ly+2,pw-20,7,surface);blockRect(px+10,ly+2,math.floor((pw-20)*(b.value or 0)/100),7,a) end
+                                if b.link and b.link~='' then local htop=math.max(py,yy);local hb=math.min(bottom,yy+r.h);hit(px,htop,pw,hb-htop,function() local url,err=pm.web.resolve(b.link,tab.url);if url then if w.ctrl then pm.web.newTab(w,url) else pm.web.go(w,tab,url) end else w.note=err end end)
+                                elseif b.blocked then hit(px,math.max(py,yy),pw,math.min(bottom,yy+r.h)-math.max(py,yy),function() w.note='Comando remoto bloqueado por seguridad' end) end
+                            end
+                        end
+                    end
+                    if tab.maxScroll>0 then local sh=math.max(16,math.floor(ph*ph/(total+22)));local sy=py+math.floor((ph-sh)*tab.scroll/tab.maxScroll);rect(x+ww-7,py,5,ph,surface);round(x+ww-7,sy,5,sh,2,a);hit(x+ww-14,py,14,ph,function() tab.scroll=clamp(tab.scroll+ph-40,0,tab.maxScroll) end) end
+                end
+            end
+            rect(x,y+hh-19,ww,19,chrome);label(w.note~='' and w.note or ('WORLDWEB 2.0  |  '..(tab.state=='page' and 'Red local - sin TLS' or tab.state)),x+8,y+hh-15,ww-16,10,muted)
+            if w.menu then
+                local mx=x+ww-207;local my=y+64;local mh=math.min(ph,173);round(mx,my,200,mh,6,C.white)
+                w.hits={};hit(x,y,ww,hh,function() w.menu=false end)
+                local options={{'Nueva pestana',function() pm.web.newTab(w) end},{'Explorar sitios',function() pm.web.go(w,tab,'',true,true) end},{'Guardar marcador',function() pm.web.bookmark(w) end},{'Ver marcadores',function() pm.web.go(w,tab,'world://bookmarks') end},{'Administrar hosting',function() openApp({title='WorldWeb Hosting',meta='Sistema',feature='web_host',action=svc.webHost}) end},{'Cerrar menu',function() end}}
+                local outside=w.hits[1];w.hits={}
+                for i,o in ipairs(options) do local yy=my+4+(i-1)*27;if yy+24<=my+mh then pill(o[1],mx+5,yy,190,24,function() w.menu=false;o[2]() end,subtle) end end
+                w.hits[#w.hits+1]=outside
+            end
+        end
+
         local fileFS=assert(svc.explorerFS,"Missing file access policy")
         local function fileList(w)
             local ok,list=pcall(fileFS.list,w.path)
@@ -7633,6 +8045,7 @@ end
         local function drawNative(w)
             if w.kind=='bank' then pm.bank.draw(w); return end
             if w.kind=='store' then pm.store.draw(w); return end
+            if w.kind=='web' then pm.web.draw(w); return end
             local x,y,ww,hh=nativeBounds(w); w.hits={}
             local function hit(label,a,b,c,d,fn,col)
                 button(label,a,b,c,d,col); w.hits[#w.hits+1]={x=a,y=b,w=c,h=d,fn=fn}
@@ -7708,7 +8121,10 @@ end
         nativeOpen=function(title)
             local w=nativeWindows[title]
             if not w then
-                if title=='Tienda' then
+                if title=='WorldWeb' then
+                    local ok,reason=allowed('web_browser');if not ok then status=tostring(reason or 'WorldWeb no disponible');dirty=true;return end
+                    w={kind='web',title='WorldWeb Neo',x=8,y=5,w=math.min(624,W-16),h=math.min(316,H-TASK-10),hidden=true,tabs={},selected=1,note='',bookmarks=pm.web.loadBookmarks()};pm.web.newTab(w)
+                elseif title=='Tienda' then
                     local ok,reason=allowed('cloud_appstore'); if not ok then status=tostring(reason or 'Tienda no disponible'); dirty=true; return end
                     w={kind='store',title='World Store',x=12,y=7,w=math.min(610,W-24),h=math.min(310,H-TASK-14),hidden=true,entries={},tab='Descubrir',query='',page=1,msg=''}
                 elseif title=='WorldPay Banking' then
@@ -7753,7 +8169,7 @@ end
             button('X',w.x+w.w-25,w.y+3,20,20,C.red)
             if w.kind=='app' then renderApp(w)
             elseif w.kind=='settings' then drawSettings(w)
-            elseif w.kind=='files' or w.kind=='guard' or w.kind=='bank' or w.kind=='store' then drawNative(w)
+            elseif w.kind=='files' or w.kind=='guard' or w.kind=='bank' or w.kind=='store' or w.kind=='web' then drawNative(w)
             elseif w.kind=='tasks' then pm.drawTasks(w)
             elseif w.kind=='launcher' then
                 desktop.startHits={}
@@ -7854,6 +8270,7 @@ end
             rect(0,H-TASK,W,TASK,C.bar); rect(0,H-TASK,W,1,C.frame)
             desktop.taskHits={}
             local pins={{kind='start',title='Inicio'},{kind='pin',title='Archivos'},{kind='pin',title='Tienda'},{kind='pin',title='Configuracion'},{kind='about',title='Sistema'}}
+            pins[#pins+1]={kind='native',title='WorldWeb'}
             if nativeWindows.Antivirus then pins[#pins+1]={kind='native',title='Antivirus'} end
             if nativeWindows['WorldPay Banking'] then pins[#pins+1]={kind='native',title='WorldPay Banking'} end
             local processes={}; for _,p in pairs(pm.processes) do processes[#processes+1]=p end
@@ -7909,6 +8326,7 @@ end
                         elseif p.kind=='about' then toggle(about)
                         elseif p.kind=='app' and p.process then app=p.process; toggle(p.process)
                         elseif nativeWindows[p.title] then toggle(nativeWindows[p.title])
+                        elseif p.title=='WorldWeb' then nativeOpen('WorldWeb')
                         elseif p.title=='Configuracion' then toggle(settings)
                         else for _,item in ipairs(items) do if item.title==p.title then openApp(item); break end end end
                         return
@@ -7938,7 +8356,7 @@ end
                 elseif x>=w.x+w.w-48 and w.kind~='launcher' then maximize(w)
                 elseif x>=w.x+w.w-72 then minimize(w)
                 else startDrag(w,x,y); if drag then drag.latched=true; status='Mover: pulsa otra vez para colocar' end end
-            elseif (w.kind=='files' or w.kind=='guard' or w.kind=='tasks' or w.kind=='bank' or w.kind=='store') and b==1 then nativeHit(w,x,y)
+            elseif (w.kind=='files' or w.kind=='guard' or w.kind=='tasks' or w.kind=='bank' or w.kind=='store' or w.kind=='web') and b==1 then nativeHit(w,x,y)
             elseif w==settings and b==1 then
                 for _,h in ipairs(configHits) do if inside(x,y,h.x,h.y,h.w,h.h) then h.fn(); break end end
             elseif w.kind=='launcher' and b==1 then
@@ -8010,6 +8428,9 @@ end
                     if w.preview then w.preview.offset=math.max(0,math.min(math.max(0,#w.preview.lines-(w.per or 1)+1),w.preview.offset+d))
                     else w.offset=math.max(0,w.offset+d) end; dirty=true
                 end
+            elseif t=='mouse_scroll' and hitWindow(x,y) and hitWindow(x,y).kind=='web' then
+                local w=hitWindow(x,y);local a=pm.web.current(w);local d=e.direction or e.scroll or e.delta
+                if type(d)=='number' and not w.menu then a.scroll=clamp(a.scroll+d*32,0,a.maxScroll or 0);dirty=true end
             elseif t=='mouse_scroll' and hitWindow(x,y) and hitWindow(x,y).kind=='app' then
                 local w=hitWindow(x,y); local a,c=cell(w,x,y); local d=e.direction or e.scroll or e.delta
                 if a and type(d)=='number' then resumeApp(w,'mouse_scroll',d,a,c) end
@@ -8093,7 +8514,7 @@ end
                 if drag then drag=nil; status='Movimiento cancelado'; dirty=true elseif active then close(active) end
             elseif t=='key' and e[2]==keys.f7 then nativeOpen('Procesos')
             elseif t=='key' and e[2]==keys.f8 then debug=not debug; dirty=true
-            elseif t=='key' and e[2]==keys.escape and full and not form then full=nil; dirty=true
+            elseif t=='key' and e[2]==keys.escape and full and not form and not (active and active.kind=='web' and active.edit) then full=nil; dirty=true
             elseif form and (active==settings or form.owner==active) and (t=='char' or t=='paste' or t=='key') then
                 if t=='char' or t=='paste' then form.value=(form.value..e[2]):sub(1,128)
                 elseif e[2]==keys.backspace then form.value=form.value:sub(1,-2)
@@ -8114,12 +8535,14 @@ end
                 if nativeWindows['WorldPay Banking'] then pm.bank.tick(nativeWindows['WorldPay Banking']) end
                 local now=textutils.formatTime(os.time('local'),true); if now~=clock then clock=now; dirty=true end
                 refreshTicks=refreshTicks+1; if refreshTicks>=20 then refreshTicks=0; refreshDesktop() end
+                pm.web.tick();pm.web.browserTick(nativeWindows.WorldWeb)
                 tick=os.startTimer(0.05)
             elseif t=='key' or t=='key_up' or t=='char' or t=='paste' then
-                if active and active.kind=='app' then resumeApp(active,table.unpack(e)) end
+                if active and active.kind=='app' then resumeApp(active,table.unpack(e)) elseif active and active.kind=='web' then pm.web.key(active,e) end
             elseif t~='mouse_click' and t~='mouse_up' and t~='mouse_drag' and t~='mouse_scroll' then
                 pm.dispatch(e)
             end
+            pm.web.event(e)
             pm.store.pump(e)
             if running and not pm.nativeOwner then
                 pm.updatePump(e)
@@ -8401,7 +8824,7 @@ function system_kernel.services()
                 getPassword=getPassword, setPassword=setPassword, setTheme=SET_THEME, explorerFS=explorerFS,
                 getDesktop=load_desktop_config, saveDesktop=save_desktop_config,
                 log=write_log, update=perform_system_update,
-                store=appstore_service, storeHost=app_appstore_server,
+                store=appstore_service, storeHost=app_appstore_server, webHost=app_web_server,
                 bank={getPin=get_bank_pin,setPin=set_bank_pin,normalize=normalize_pin,
                     history=function()
                         local list={}; local path='/world_data/logs/system.log'
