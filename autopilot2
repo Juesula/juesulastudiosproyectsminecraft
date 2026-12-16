@@ -1,79 +1,99 @@
--- WORLD AI / Autopilot V1 - CC:Tweaked + CC:LiDAR
--- Usage: autopilot <outerL> <innerL> <center> <innerR> <outerR> [--drive]
-local a = {...}
-if #a < 5 then
-  print('Uso: autopilot <extI> <intI> <centro> <intD> <extD> [--drive]')
-  print('Perifericos disponibles:')
-  for _, n in ipairs(peripheral.getNames()) do print(n) end
-  return
-end
+-- WORLD AI V2 - CC: LiDAR, un sensor frontal
+-- Ejecutar: autopilot (prueba) o autopilot drive (motor)
+local args = {...}
+local drive = args[1] == 'drive'
+local lidar = peripheral.wrap('back')
 local ROAD = 'roads:asphalt'
-local DRIVE = a[6] == '--drive'
-local POWER = 3 -- redstone 1..15; adjust to your transmission
-local TURN = 4
-local MAX_DISTANCE = 5
-local sensors = {}
+local H = 2 -- altura del centro del sensor sobre el asfalto (bloques)
+local DOWN = -1 -- cambiar a 1 si la prueba detecta el suelo con angulo positivo
+local INVERT = false -- cambiar a true si gira al reves
+local POWER = 3 -- senal analogica, no velocidad garantizada
+local PULSE = 0.20
+local PERIOD = 12
 local function stop()
-  rs.setAnalogOutput('front', 0)
-  rs.setAnalogOutput('left', 0)
-  rs.setAnalogOutput('right', 0)
-  rs.setAnalogOutput('back', 15)
+  redstone.setAnalogOutput('front',0)
+  redstone.setOutput('left',false)
+  redstone.setOutput('right',false)
+  redstone.setOutput('top',true)
 end
-local function run()
-  for i = 1, 5 do
-    for j = 1, i-1 do assert(a[i] ~= a[j], 'Sensor repetido') end
-    local s = assert(peripheral.wrap(a[i]), 'No existe: '..a[i])
-    assert(type(s.test) == 'function', 'No es LiDAR: '..a[i])
-    sensors[i] = s
-    s.setRotationPeriod(0)
-    s.setHorizontalFov(2)
-    s.setVerticalFov(2)
-    s.setRange(MAX_DISTANCE)
-    s.setShowLaser(false)
-    s.setIgnoreFluids(false)
-  end
-  while true do
-    local road = {}
-    local jobs = {}
-    for i = 1, 5 do
-      local index = i
-      jobs[i] = function()
-        local scan = sensors[index].test(3, 1)
-        local hit = scan and scan.rays and scan.rays[2]
-        road[index] = hit ~= nil and hit.name == ROAD
-          and type(hit.distance) == 'number' and hit.distance <= MAX_DISTANCE
+local function move(dir)
+  if not drive then return end
+  if INVERT then dir = -dir end
+  redstone.setOutput('left',dir < 0)
+  redstone.setOutput('right',dir > 0)
+  redstone.setOutput('top',false)
+  redstone.setAnalogOutput('front',POWER)
+  sleep(PULSE)
+  stop()
+end
+local function scan()
+  local n, good = {0,0,0}, {0,0,0}
+  local near, far = false,false
+  local start = os.clock()
+  -- Barrido completo de ida y vuelta; nunca avanza mientras escanea.
+  repeat
+    local d = lidar.test(9,1)
+    if type(d) ~= 'table' or type(d.rays) ~= 'table' or type(d.horizontalAngle) ~= 'number' then error('Respuesta LiDAR inesperada') end
+    local a = d.horizontalAngle
+    local s = a < -12 and 1 or (a > 12 and 3 or 2)
+    local seen,ok = false,false
+    local nOk,fOk = false,false
+    for i=1,9 do
+      local r = d.rays[i]
+      if type(r)=='table' and type(r.verticalAngle)=='number' and type(r.distance)=='number' then
+        local pitch = r.verticalAngle * DOWN
+        if pitch >= 10 and pitch <= 50 then
+          -- Descartar impactos que no coincidan con el plano de la carretera.
+          local depth = r.distance * math.sin(math.rad(pitch))
+          if math.abs(depth-H) <= 0.65 then
+            seen = true
+            if r.name == ROAD then
+              local forward = r.distance * math.cos(math.rad(pitch)) * math.cos(math.rad(a))
+              if forward >= H*0.7 and forward <= 10 then
+                ok = true
+                if forward <= H*1.6 then nOk=true end
+                if forward > H*1.6 then fOk=true end
+              end
+            end
+          end
+        end
       end
     end
-    parallel.waitForAll(table.unpack(jobs))
-    local el, il, c, ir, er = table.unpack(road, 1, 5)
-    local go = il and c and ir and (el or er)
-    local left, right = 0, 0
-    local state = 'FRENANDO'
-    if go then
-      state = 'RECTO'
-      if not el then right = TURN; state = 'DERECHA'
-      elseif not er then left = TURN; state = 'IZQUIERDA' end
-    end
-    if DRIVE and go then
-      rs.setAnalogOutput('left', left)
-      rs.setAnalogOutput('right', right)
-      rs.setAnalogOutput('back', 0)
-      rs.setAnalogOutput('front', (left + right > 0) and 1 or POWER)
-    else
-      stop()
-    end
-    term.setCursorPos(1,1)
-    term.clearLine()
-    print('WORLD AI | '..(DRIVE and 'ACTIVO' or 'PRUEBA'))
-    term.clearLine()
-    for i=1,5 do write(road[i] and '[OK]' or '[--]') end
-    print('')
-    term.clearLine()
-    print(state)
-    sleep(0.1)
-  end
+    n[s]=n[s]+1
+    if seen and ok then good[s]=good[s]+1 end
+    if s==2 then near=near or nOk; far=far or fOk end
+    sleep(0.05)
+  until os.clock()-start >= 1.5
+  local score={0,0,0}
+  for i=1,3 do if n[i]>0 then score[i]=good[i]/n[i] end end
+  return score,near,far
 end
 stop()
-local ok, err = pcall(run)
+local ok,err=pcall(function()
+  assert(lidar and lidar.test,'No se encuentra el LiDAR en back')
+  lidar.setRotationPeriod(PERIOD)
+  lidar.setHorizontalFov(80)
+  lidar.setVerticalFov(90)
+  lidar.setRange(12)
+  lidar.setShowLaser(false)
+  lidar.setBackAndForth(true)
+  while true do
+    local s,near,far=scan()
+    local dir, action=0,'FRENO'
+    local safe=near and far and s[2]>=0.65 and (s[1]>=0.6 or s[3]>=0.6)
+    if safe then
+      if s[1]-s[3]>0.25 then dir=-1; action='IZQUIERDA'
+      elseif s[3]-s[1]>0.25 then dir=1; action='DERECHA'
+      else action='RECTO' end
+    end
+    term.clear(); term.setCursorPos(1,1)
+    print('WORLD AI / V2 '..(drive and 'DRIVE' or 'TEST'))
+    print(('I:%d%% C:%d%% D:%d%%'):format(math.floor(s[1]*100),math.floor(s[2]*100),math.floor(s[3]*100)))
+    print('Suelo cerca: '..tostring(near))
+    print('Suelo lejos: '..tostring(far))
+    print(action)
+    if safe then move(dir) else stop() end
+  end
+end)
 stop()
-if not ok then printError(tostring(err)) end
+if not ok then print(tostring(err)) end
