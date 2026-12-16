@@ -1,0 +1,79 @@
+-- WORLD AI / Autopilot V1 - CC:Tweaked + CC:LiDAR
+-- Usage: autopilot <outerL> <innerL> <center> <innerR> <outerR> [--drive]
+local a = {...}
+if #a < 5 then
+  print('Uso: autopilot <extI> <intI> <centro> <intD> <extD> [--drive]')
+  print('Perifericos disponibles:')
+  for _, n in ipairs(peripheral.getNames()) do print(n) end
+  return
+end
+local ROAD = 'roads:asphalt'
+local DRIVE = a[6] == '--drive'
+local POWER = 3 -- redstone 1..15; adjust to your transmission
+local TURN = 4
+local MAX_DISTANCE = 5
+local sensors = {}
+local function stop()
+  rs.setAnalogOutput('front', 0)
+  rs.setAnalogOutput('left', 0)
+  rs.setAnalogOutput('right', 0)
+  rs.setAnalogOutput('back', 15)
+end
+local function run()
+  for i = 1, 5 do
+    for j = 1, i-1 do assert(a[i] ~= a[j], 'Sensor repetido') end
+    local s = assert(peripheral.wrap(a[i]), 'No existe: '..a[i])
+    assert(type(s.test) == 'function', 'No es LiDAR: '..a[i])
+    sensors[i] = s
+    s.setRotationPeriod(0)
+    s.setHorizontalFov(2)
+    s.setVerticalFov(2)
+    s.setRange(MAX_DISTANCE)
+    s.setShowLaser(false)
+    s.setIgnoreFluids(false)
+  end
+  while true do
+    local road = {}
+    local jobs = {}
+    for i = 1, 5 do
+      local index = i
+      jobs[i] = function()
+        local scan = sensors[index].test(3, 1)
+        local hit = scan and scan.rays and scan.rays[2]
+        road[index] = hit ~= nil and hit.name == ROAD
+          and type(hit.distance) == 'number' and hit.distance <= MAX_DISTANCE
+      end
+    end
+    parallel.waitForAll(table.unpack(jobs))
+    local el, il, c, ir, er = table.unpack(road, 1, 5)
+    local go = il and c and ir and (el or er)
+    local left, right = 0, 0
+    local state = 'FRENANDO'
+    if go then
+      state = 'RECTO'
+      if not el then right = TURN; state = 'DERECHA'
+      elseif not er then left = TURN; state = 'IZQUIERDA' end
+    end
+    if DRIVE and go then
+      rs.setAnalogOutput('left', left)
+      rs.setAnalogOutput('right', right)
+      rs.setAnalogOutput('back', 0)
+      rs.setAnalogOutput('front', (left + right > 0) and 1 or POWER)
+    else
+      stop()
+    end
+    term.setCursorPos(1,1)
+    term.clearLine()
+    print('WORLD AI | '..(DRIVE and 'ACTIVO' or 'PRUEBA'))
+    term.clearLine()
+    for i=1,5 do write(road[i] and '[OK]' or '[--]') end
+    print('')
+    term.clearLine()
+    print(state)
+    sleep(0.1)
+  end
+end
+stop()
+local ok, err = pcall(run)
+stop()
+if not ok then printError(tostring(err)) end
