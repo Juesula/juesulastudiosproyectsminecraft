@@ -1,7 +1,7 @@
 -- MAX BURGUER | SERVIDOR | Minecraft 1.21.1 NeoForge
 -- Requiere CC:Tweaked, DirectGPU y Lightman's Currency.
 -- Copia este archivo al ordenador correspondiente como startup.lua.
--- Edita la configuracion justo debajo: edit startup.lua
+-- Configuracion interactiva: startup configurar (servidor y kiosco)
 -- Para mostrar IDs y perifericos: startup perifericos
 -- Usa Ctrl+T para detener el programa.
 -- DirectGPU recomendado 1.0.25+, Rednet inalambrico; usa un entorno de confianza.
@@ -30,29 +30,13 @@ local MB_CONFIG = {
   serverId=os.getComputerID(), -- ID automatico del servidor
   modem="", gpu="", -- modem inalambrico y GPU: autodetectar si vacio
   display={mode="gui",width=640,height=360}, -- resolucion explicita como WorldOS
-  protocol="maxburguer.v1",
+  protocol="maxburguer.v3",
   -- SOLO servidor: conecta un SEGUNDO modem (cableado) a los inventarios.
   -- No abrir Rednet en el modem cableado; solo se usa para mover objetos.
   -- Estos son los nombres de inventario de esa red.
-  treasury="minecraft:barrel_0",
-  stock={"minecraft:chest_0"},
-  kiosks={
-    [1]={label="Kiosco 1",payment="minecraft:barrel_1",pickup="minecraft:barrel_2"},
-    -- [4]={label="Kiosco 2",payment="minecraft:barrel_3",pickup="minecraft:barrel_4"},
-  },
-  -- ID del monitor de pedidos. Solo puede consultar.
-  monitors={[2]=true},
-  workers={[3]=true}, -- IDs de ordenadores autorizados de cocina/personal
-  defaultMode="manual", -- "manual" o "auto"
-  enableAuto=true, enableManual=true,
-  coins={
-    ["lightmanscurrency:coin_copper"]=1,
-    ["lightmanscurrency:coin_iron"]=10,
-    ["lightmanscurrency:coin_gold"]=100,
-    ["lightmanscurrency:coin_emerald"]=1000,
-    ["lightmanscurrency:coin_diamond"]=10000,
-    ["lightmanscurrency:coin_netherite"]=100000,
-  },
+  stock={},kiosks={},monitors={},workers={},
+  defaultMode="manual",enableAuto=true,enableManual=true,
+  coins={},
   -- Objetos de ejemplo VANILLA: cambialos por la comida real en el servidor.
   initialProducts={
     {id=1,name="Hamburguesa",item="minecraft:cooked_beef",price=10,icon="burger",enabled=true},
@@ -141,6 +125,78 @@ function M.copy(t) return textutils.unserialize(textutils.serialize(t)) end
 return M
 
 end)()
+
+-- Configuracion interactiva persistente: nunca requiere editar el programa.
+local function MB_COINS()
+  local t={}
+  for i,name in ipairs({"copper","iron","gold","emerald","diamond","netherite"}) do
+    local v=10^(i-1)
+    t["lightmanscurrency:coin_"..name]=v
+    t["lightmanscurrency:coinpile_"..name]=v*9
+    t["lightmanscurrency:coinblock_"..name]=v*36
+  end
+  return t
+end
+local function MB_INVENTORIES()
+  local a={};local sides={left=true,right=true,top=true,bottom=true,front=true,back=true}
+  for _,n in ipairs(peripheral.getNames()) do
+    -- Nombres remotos estables: los dos ordenadores tienen que ver el mismo barril.
+    if not sides[n] and peripheral.hasType(n,"inventory") then a[#a+1]=n end
+  end
+  table.sort(a);return a
+end
+local function MB_SETUP(role)
+  if role~="server" and role~="kiosk" then return true end
+  local C=MB_COMMON
+  local path="maxburguer.v3."..role..".cfg"
+  local s=C.load(path,{})
+  local function persist() C.save(path,s) end
+  if MB_ARG=="monedas" and role=="server" then
+    s.coins=s.coins or MB_COINS()
+    print("Valor en unidades de cobre. ENTER vacio para finalizar.")
+    while true do
+      write("ID de moneda (ej. lightmanscurrency:coin_gold): ");local key=read()
+      if key=="" then break end
+      write("Valor entero (0 para desactivar): ");local n=tonumber(read())
+      if key:match("^[%w_]+:[%w_./-]+$") and n and n>=0 and n<=100000000 and n%1==0 then
+        if n==0 then s.coins[key]=nil else s.coins[key]=n end
+        persist();print("Guardado")
+      else print("Valor o ID invalido") end
+    end
+    return false
+  end
+  local need=role=="server" and type(s.stock)~="table" or role=="kiosk" and (type(s.barrel)~="string" or type(s.treasury)~="string")
+  if MB_ARG=="configurar" or need then
+    local a=MB_INVENTORIES()
+    print("MAX BURGUER 3.0 - "..role.." #"..os.getComputerID())
+    if #a==0 then print("No hay inventarios de red. Conecta modem cableado al ordenador y activa el de cada inventario.");return false end
+    for i,n in ipairs(a) do print(i..". "..n) end
+    if role=="kiosk" then
+      local old=C.load("maxburguer.v3.pending",{})
+      if old.request then print("Hay un pago pendiente. Resuelvelo antes de cambiar barriles.");return false end
+      write("Numero del barril PUBLICO (pago y recogida): ");local i=tonumber(read())
+      write("Numero de la CAJA PRIVADA: ");local j=tonumber(read())
+      if not a[i] or not a[j] or i==j then print("Seleccion incorrecta. Ejecuta startup configurar.");return false end
+      s.barrel=a[i];s.treasury=a[j];persist()
+    else
+      write("Numeros de almacenes separados por espacios (0 = solo manual): ");local line=read()
+      local stock,used={},{}
+      if line~="0" then
+        for num in line:gmatch("%S+") do local n=a[tonumber(num)]
+          if not n or used[n] then print("Seleccion incorrecta. Ejecuta startup configurar.");return false end
+          stock[#stock+1]=n;used[n]=true
+        end
+        if #stock==0 then print("Selecciona al menos un almacen o 0.");return false end
+      end
+      s.stock=stock;s.coins=s.coins or MB_COINS();persist()
+    end
+    print("Configuracion guardada.")
+    if MB_ARG=="configurar" then print("Ejecuta reboot o startup iniciar.");return false end
+  end
+  if role=="server" then MB_CONFIG.stock=s.stock;MB_CONFIG.coins=s.coins or MB_COINS()
+  else MB_CONFIG.barrel=s.barrel;MB_CONFIG.treasury=s.treasury end
+  return true
+end
 
 local MB_UI=(function()
 local C=MB_COMMON
@@ -410,21 +466,10 @@ local U=MB_UI
 local cfg=C.config
 assert(os.getComputerID()==cfg.serverId,"Configura serverId con el ID de este ordenador")
 assert(cfg.defaultMode=="auto" and cfg.enableAuto or cfg.defaultMode=="manual" and cfg.enableManual,"Modo predeterminado desactivado")
-local used={}
-local function reserve(name)
-  assert(type(name)=="string" and name~="" and not used[name],"Inventario repetido o sin configurar: "..tostring(name))
-  used[name]=true
-end
-reserve(cfg.treasury)
-for _,n in ipairs(cfg.stock) do reserve(n) end
-for id,k in pairs(cfg.kiosks) do
-  assert(type(id)=="number" and id~=cfg.serverId and not cfg.monitors[id],"ID de kiosco repetido")
-  reserve(k.payment);reserve(k.pickup)
-end
-local denoms={}
-for _,v in pairs(cfg.coins) do assert(type(v)=="number" and v>=1 and v==math.floor(v),"Valor de moneda invalido");denoms[#denoms+1]=v end
-table.sort(denoms)
-for i=2,#denoms do assert(denoms[i]%denoms[i-1]==0,"Las denominaciones deben ser divisibles") end
+local registry=C.load("maxburguer.v3.registry",{kiosks={},workers={}})
+cfg.kiosks=registry.kiosks or {};cfg.workers=registry.workers or {}
+registry.kiosks=cfg.kiosks;registry.workers=cfg.workers
+local function saveRegistry()C.save("maxburguer.v3.registry",registry)end
 C.modem()
 local screen=U.new()
 local db=C.load("maxburguer.db",{products=C.copy(cfg.initialProducts),orders={},nextOrder=1,nextProduct=5,revenue=0})
@@ -483,37 +528,59 @@ local function auto(o)
   end)
   if not ok then mark(o,"review",tostring(err)) end
 end
-local function checkout(kid,msg)
+local function register(kid,barrel,till)
+  if type(barrel)~="string" or type(till)~="string" or barrel==till or #barrel>128 or #till>128 then return false,"Selecciona dos inventarios distintos" end
+  if kid==cfg.serverId or cfg.workers[kid] then return false,"ID pertenece a otro rol" end
+  local existing=cfg.kiosks[kid]
+  if existing and existing.pickup==barrel and existing.till==till then return true end
+  if existing and active(kid) then return false,"Hay pedido pendiente en la vinculacion anterior" end
+  if not pcall(C.inv,barrel) then return false,"El servidor no ve barril "..barrel end
+  for _,n in ipairs(cfg.stock) do if n==barrel or n==till then return false,"Conflicto con almacen" end end
+  for id,k in pairs(cfg.kiosks) do if id~=kid and (k.pickup==barrel or k.pickup==till or k.till==barrel or k.till==till) then return false,"Inventario asignado a otro kiosco" end end
+  cfg.kiosks[kid]={label="Kiosco "..kid,pickup=barrel,till=till};saveRegistry();return true
+end
+local function reserveOrder(kid,msg)
   local k=cfg.kiosks[kid]
+  if not k then return false,"Kiosco no vinculado" end
   if type(msg.token)~="string" or #msg.token>96 then return false,"Solicitud invalida" end
-  local old=knownToken(kid,msg.token)
-  if old then return true,old end
-  if active(kid) then return false,"Hay un pedido pendiente; recoge o consulta al personal" end
+  local old=knownToken(kid,msg.token);if old then return true,old end
+  if active(kid) then return false,"Hay un pedido pendiente; recoge primero" end
   local quote,err=E.quote(db.products,msg.cart);if not quote then return false,err end
-  if msg.total~=quote.total then return false,"El precio cambio. Actualiza el carrito." end
-  if (msg.mode~="auto" and msg.mode~="manual") or (msg.mode=="auto" and not cfg.enableAuto) or (msg.mode=="manual" and not cfg.enableManual) then return false,"Modo no disponible" end
-  if not C.empty(k.pickup) then return false,"Vacia la bandeja inferior antes de pagar" end
+  if quote.total~=msg.total then return false,"Precio actualizado; vuelve al carrito" end
+  if msg.mode~="manual" and msg.mode~="auto" then return false,"Modo invalido" end
+  if msg.mode=="auto" and not cfg.enableAuto or msg.mode=="manual" and not cfg.enableManual then return false,"Modo desactivado" end
+  -- El barril es el deposito y la recogida. No se toca el dinero desde servidor.
+  for _,v in pairs(C.inv(k.pickup).list()) do if not cfg.coins[v.name] then return false,"Retira objetos no monetarios del barril" end end
   if msg.mode=="auto" then
-    local ok,item=E.has(C.items(cfg.stock),E.required(quote.lines));if not ok then return false,"Sin stock: "..item end
+    local stock=C.items(cfg.stock)
+    for _,o in ipairs(db.orders) do
+      if o.mode=="auto" and (o.status=="reserved" or o.status=="auto_wait" or o.status=="delivering" or o.status=="review") then
+        for item,n in pairs(o.remaining or {}) do stock[item]=(stock[item] or 0)-n end
+      end
+    end
+    local ok,item=E.has(stock,E.required(quote.lines));if not ok then return false,"Sin stock reservado: "..item end
   end
-  local deposit=C.inv(k.payment).list();local cash=C.inv(cfg.treasury).list()
-  local p,ch,ex=E.payment(deposit,cash,cfg.coins,quote.total)
-  if not p then return false,"Introduce el importe exacto o monedas con cambio disponible" end
   local o={id=db.nextOrder,kiosk=kid,token=msg.token,lines=quote.lines,total=quote.total,mode=msg.mode,
-    status="paying",remaining=E.required(quote.lines),change=ex,paid=false,time=os.epoch("utc"),
-    paymentPlan=p,changePlan=ch,note="Pago iniciado"}
-  db.nextOrder=db.nextOrder+1;db.orders[#db.orders+1]=o;save()
-  local ok,failure=pcall(function()
-    -- Cobrar primero. Las monedas para cambio se toman de la caja original,
-    -- verificando los slots antes de transferir.
-    transfer(k.payment,cfg.treasury,p)
-    transfer(cfg.treasury,k.pickup,ch)
-  end)
-  if not ok then mark(o,"review","Pago incompleto; no reintentar: "..tostring(failure));return true,o end
-  o.paid=true;db.revenue=db.revenue+o.total
-  mark(o,msg.mode=="auto" and "auto_wait" or "preparing","Pago confirmado")
-  if o.mode=="auto" then auto(o) end
-  return true,o
+    status="reserved",remaining=E.required(quote.lines),paid=false,time=os.epoch("utc"),note="Esperando cobro del kiosco"}
+  db.nextOrder=db.nextOrder+1;db.orders[#db.orders+1]=o;save();return true,o
+end
+local function confirmOrder(kid,msg)
+  local o=knownToken(kid,msg.token);if not o then return false,"Reserva desconocida; no repetir cobro" end
+  if msg.type=="paid" then
+    if o.paid then return true,o end
+    if o.status~="reserved" or msg.total~=o.total or type(msg.change)~="number" or msg.change<0 or msg.change%1~=0 then return false,"Reserva no valida; revision" end
+    o.paid=true;o.change=msg.change;db.revenue=db.revenue+o.total
+    mark(o,o.mode=="auto" and "auto_wait" or "preparing","Cobro confirmado por kiosco")
+    if o.mode=="auto" then auto(o) end
+    return true,o
+  elseif msg.type=="cancel" then
+    if o.status=="reserved" then mark(o,"cancelled","Kiosco cancelo antes de mover monedas") end
+    return true,o
+  elseif msg.type=="review" then
+    if o.status=="reserved" then mark(o,"review","Cobro local interrumpido; revisar caja y barril") end
+    return true,o
+  end
+  return false,"Solicitud invalida"
 end
 local function workerAllowed(id)
   return cfg.workers[id]==true and id~=cfg.serverId and not cfg.kiosks[id] and not cfg.monitors[id]
@@ -538,16 +605,15 @@ local function snapshot(kid,role)
   if role=="kiosk" then
     -- El catalogo siempre es consultable. Los pagos requieren kiosco registrado.
     data.products=db.products;data.mode=cfg.defaultMode;data.enableAuto=cfg.enableAuto;data.enableManual=cfg.enableManual
-    data.registered=k~=nil;data.balance=0
+    data.registered=k~=nil;data.balance=0;data.coins=cfg.coins
     if k then
       data.active=active(kid)
-      local ok,v=pcall(C.amount,k.payment,cfg.coins);data.balance=ok and v or 0
-      data.error=not ok and tostring(v) or nil
-    else data.error="Kiosco #"..kid.." sin configurar en servidor; solo catalogo" end
+      data.error=not pcall(C.inv,k.pickup) and "Barril de recogida desconectado" or nil
+    else data.error="Vinculando barril del kiosco #"..kid end
   elseif role=="monitor" then
     data.orders={}
     for i=1,#db.orders do local o=db.orders[i]
-      if o.status~="cancelled" and o.status~="collected" then data.orders[#data.orders+1]=publicOrder(o,false) end
+      if o.status~="cancelled" and o.status~="collected" and o.status~="reserved" then data.orders[#data.orders+1]=publicOrder(o,false) end
     end
   elseif role=="worker" then
     data.registered=workerAllowed(kid);data.orders={};data.products={};data.stock={}
@@ -555,8 +621,8 @@ local function snapshot(kid,role)
       data.products=db.products;data.stock=stockSnapshot()
       local closed=0
       for i=#db.orders,1,-1 do local o=db.orders[i]
-        if o.status~="collected" and o.status~="cancelled" then data.orders[#data.orders+1]=publicOrder(o,true)
-        elseif closed<60 then closed=closed+1;data.orders[#data.orders+1]=publicOrder(o,true) end
+        if o.status~="collected" and o.status~="cancelled" and o.status~="reserved" then data.orders[#data.orders+1]=publicOrder(o,true)
+        elseif (o.status=="collected" or o.status=="cancelled") and closed<60 then closed=closed+1;data.orders[#data.orders+1]=publicOrder(o,true) end
       end
     end
   end
@@ -584,18 +650,21 @@ local function handle(id,msg)
   if role~="kiosk" and role~="monitor" and role~="worker" then return end
   if msg.type=="sync" or msg.type=="discover" then
     if lastSync[id] and now-lastSync[id]<800 then return end
-    lastSync[id]=now;C.send(id,snapshot(id,role))
-  elseif msg.type=="checkout" and role=="kiosk" then
-    if lastCheckout[id] and now-lastCheckout[id]<1200 then return end
-    lastCheckout[id]=now
-    local r={type="result",role="kiosk",server=cfg.serverId,token=msg.token,ok=false}
-    if not cfg.kiosks[id] then r.error="Configura kiosks["..id.."] en el servidor"
-    else
-      local ok,accepted,res=pcall(checkout,id,msg)
-      if not ok then r.error="Error de periferico: "..tostring(accepted)
-      else r.ok=accepted;r.order=accepted and res or nil;r.error=not accepted and res or nil end
-    end
-    C.send(id,r);C.send(id,snapshot(id,"kiosk"))
+    lastSync[id]=now
+    if role=="worker" and not cfg.kiosks[id] and id~=cfg.serverId and not cfg.workers[id] then cfg.workers[id]=true;saveRegistry() end
+    local regError
+    if role=="kiosk" then local ok,err=register(id,msg.barrel,msg.treasury);if not ok then regError=err end end
+    local snap=snapshot(id,role)
+    if regError then snap.registered=false;snap.error=regError end
+    C.send(id,snap)
+  elseif (msg.type=="reserve" or msg.type=="paid" or msg.type=="cancel" or msg.type=="review") and role=="kiosk" then
+    local rateKey=tostring(id)..":"..msg.type
+    if lastCheckout[rateKey] and now-lastCheckout[rateKey]<700 then return end
+    lastCheckout[rateKey]=now
+    local fn=msg.type=="reserve" and reserveOrder or confirmOrder
+    local ok,accepted,res=pcall(fn,id,msg)
+    C.send(id,{type="result",phase=msg.type,role="kiosk",server=cfg.serverId,token=msg.token,ok=ok and accepted or false,order=ok and accepted and res or nil,error=not ok and tostring(accepted) or not accepted and res or nil})
+    C.send(id,snapshot(id,"kiosk"))
   elseif msg.type=="worker_ready" and role=="worker" then
     if lastWorker[id] and now-lastWorker[id]<1000 then return end
     lastWorker[id]=now
@@ -696,6 +765,8 @@ local function render()
           if ok and yes then mark(o,"ready","Entrega manual lista");message="" else message="Falta colocar comida en la bandeja" end
         end,p.green)
       elseif o.status=="auto_wait" then screen:btn(12,365,260,36,"Reintentar automatico",function()auto(o)end,p.green)
+      elseif o.status=="reserved" then
+        screen:btn(12,365,260,36,"Pasar a revision",function()mark(o,"review","Revision solicitada por administrador")end,p.red)
       elseif o.status=="review" then
         screen:btn(12,365,260,36,"Cerrar tras revision manual",function()mark(o,"cancelled","Cerrado por administrador; verificar devolucion");detail=nil end,p.red)
       end
@@ -711,8 +782,7 @@ local function render()
   elseif tab=="info" then
     screen:text(12,136,"Pedidos registrados: "..#db.orders,19,p.cream)
     screen:text(12,170,"Ingresos cobrados: "..db.revenue.." c",19,p.cream)
-    local ok,v=pcall(C.amount,cfg.treasury,cfg.coins)
-    screen:text(12,204,C.clip(ok and ("Caja: "..v.." c") or tostring(v),60),16,p.yellow)
+    screen:text(12,204,"Cajas administradas por los kioscos",16,p.yellow)
     local y=242;for id,k in pairs(cfg.kiosks) do if y<410 then screen:text(12,y,"Kiosco #"..id.."  "..C.clip(k.label,28),16,p.muted);y=y+30 end end
   end
   if (tab=="products" or (tab=="orders" and not detail)) then
@@ -735,7 +805,7 @@ while true do
   if e=="rednet_message" and c==cfg.protocol then
     local ok,err=pcall(handle,a,b)
     if not ok then message=tostring(err);dirty=true end
-    if type(b)=="table" and (b.type=="checkout" or b.type=="worker_ready") then dirty=true end
+    if type(b)=="table" and (b.type=="reserve" or b.type=="paid" or b.type=="cancel" or b.type=="review" or b.type=="worker_ready" or b.type=="discover") then dirty=true end
   elseif e=="timer" and a==tick then
     if screen:touch() then dirty=true end
     local now=os.epoch("utc")
@@ -766,6 +836,7 @@ local function MB_BOOT()
     if fs.exists(marker) then fs.delete(marker) end
     print("Marcador borrado. Haz una copia del mundo antes de ejecutar startup prueba.");return
   end
+  if command~="prueba" and not MB_SETUP("server") then return end
   if command~="prueba" and command~="iniciar" and not (command==nil and MB_CONFIG.autoStart) then
     print("MAX BURGUER - inicio seguro. No se ha abierto DirectGPU.")
     print("1. startup perifericos")
