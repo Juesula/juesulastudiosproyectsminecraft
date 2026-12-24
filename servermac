@@ -4,7 +4,7 @@
 -- Edita la configuracion justo debajo: edit startup.lua
 -- Para mostrar IDs y perifericos: startup perifericos
 -- Usa Ctrl+T para detener el programa.
--- DirectGPU recomendado 1.0.25+, red cableada de confianza.
+-- DirectGPU recomendado 1.0.25+, Rednet inalambrico; usa un entorno de confianza.
 -- Para monitor manual, usa display={x=100,y=64,z=20,facing="north",blocksW=4,blocksH=3}.
 -- Las coordenadas, los inventarios y los IDs dependen de tu mundo.
 -- En kiosks, configura ID del kiosco y barriles de pago/recogida.
@@ -12,13 +12,17 @@
 -- Los objetos iniciales son ejemplos; cambia sus IDs desde Productos.
 -- Verifica las denominaciones de Lightman's Currency de tu servidor.
 -- Ante un pago en revision, revisa los inventarios antes de cerrar.
+-- Los inventarios siguen conectados mediante cable al servidor; Rednet no mueve objetos.
+-- Rednet no cifra ni autentica los mensajes. No usar en un entorno con ordenadores hostiles.
 
 local MB_CONFIG = {
   serverId=os.getComputerID(), -- ID automatico del servidor
-  modem="", gpu="", -- vacio = detectar automaticamente
+  modem="", gpu="", -- modem inalambrico y GPU: autodetectar si vacio
   display={width=640,height=480}, -- DirectGPU 1.0.25+, resolucion solicitada
   protocol="maxburguer.v1",
-  -- SOLO servidor: nombres de inventario de la red cableada
+  -- SOLO servidor: conecta un SEGUNDO modem (cableado) a los inventarios.
+  -- No abrir Rednet en el modem cableado; solo se usa para mover objetos.
+  -- Estos son los nombres de inventario de esa red.
   treasury="minecraft:barrel_0",
   stock={"minecraft:chest_0"},
   kiosks={
@@ -80,13 +84,26 @@ function M.save(path,data)
 end
 function M.modem()
   local n=M.config.modem
+  local function wireless(name)
+    if not peripheral.hasType(name,"modem") then return false end
+    local m=peripheral.wrap(name)
+    return m and m.isWireless()
+  end
   if n=="" then
-    for _,v in ipairs(peripheral.getNames()) do
-      if peripheral.hasType(v,"modem") and not peripheral.wrap(v).isWireless() then n=v;break end
+    for _,side in ipairs({"left","right","top","bottom","front","back"}) do
+      if wireless(side) then n=side;break end
+    end
+    if n=="" then
+      for _,name in ipairs(peripheral.getNames()) do
+        if wireless(name) then n=name;break end
+      end
     end
   end
-  if n=="" then error("Conecta un modem cableado y activalo.") end
+  assert(n~="" and wireless(n),"Conecta un modem inalambrico y revisa modem al principio de startup.lua")
+  -- Solo Rednet inalambrico; el cable de inventarios no transporta mensajes.
+  rednet.close()
   rednet.open(n)
+  print("Rednet inalambrico: "..n)
 end
 function M.send(id,msg) rednet.send(id,msg,M.config.protocol) end
 function M.clip(s,n) s=tostring(s or ""); return #s>n and s:sub(1,n-2)..".." or s end
@@ -125,7 +142,7 @@ function U.new()
     end
     if not gpu then
       local found={peripheral.find("directgpu")}
-      assert(#found<=1,"Hay varios GPU en red. Especifica gpu en config.lua")
+      assert(#found<=1,"Hay varios GPU en red. Especifica gpu al principio de startup.lua")
       gpu=found[1]
     end
   end
