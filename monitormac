@@ -1,0 +1,389 @@
+-- MAX BURGUER | MONITOR | Minecraft 1.21.1 NeoForge
+-- Requiere CC:Tweaked, DirectGPU y Lightman's Currency.
+-- Copia este archivo al ordenador correspondiente como startup.lua.
+-- Edita la configuracion justo debajo: edit startup.lua
+-- Para mostrar IDs y perifericos: startup perifericos
+-- Usa Ctrl+T para detener el programa.
+-- DirectGPU recomendado 1.0.25+, Rednet inalambrico; usa un entorno de confianza.
+-- Autoarranque activado. El marcador de seguridad bloquea reinicios tras fallos.
+-- startup prueba: prueba grafica corta. startup seguro: no abre DirectGPU.
+-- Para desactivar el autoarranque, cambia autoStart=false.
+-- Para monitor fisico usa display={mode="monitor",x=100,y=64,z=20,facing="north",blocksW=4,blocksH=3}.
+-- El modo por defecto GUI abre la pantalla grafica del propio ordenador.
+-- No se usa autodeteccion de pantallas. Los inventarios siguen por cable.
+-- Rednet no autentica ni cifra mensajes. Usa una red/servidor de confianza.
+-- Las coordenadas, los inventarios y los IDs dependen de tu mundo.
+-- Configura serverId con el numero que muestra "id" en el servidor.
+-- Solo necesita modem inalambrico para mensajes; los inventarios de pago/recogida
+-- se conectan por cable al servidor (el ordenador cliente no necesita ese cable).
+
+local MB_ARG = (...)
+local MB_CONFIG = {
+  autoStart=true, -- iniciar automaticamente al encender
+  mouseEvent="mouse_up", -- usar mouse_click si tu version no entrega mouse_up
+  serverId=0, -- CAMBIAR por el ID real del ordenador servidor
+  modem="", gpu="", -- modem inalambrico y GPU: autodetectar si vacio
+  display={mode="gui",width=640,height=360},
+  protocol="maxburguer.v1",
+  defaultMode="manual",
+}
+
+-- Diagnostico opcional, sin entrar en la aplicacion.
+if MB_ARG == "perifericos" then
+  print("ID de este ordenador: "..os.getComputerID())
+  for _,n in ipairs(peripheral.getNames()) do
+    local types={peripheral.getType(n)}
+    print(n.."  ["..table.concat(types,", ").."]")
+    if peripheral.hasType(n,"inventory") then
+      for slot,item in pairs(peripheral.wrap(n).list()) do print("  "..slot..": "..item.name.." x"..item.count) end
+    end
+  end
+  return
+end
+
+local MB_COMMON=(function()
+local M={}
+M.config=MB_CONFIG
+function M.load(path,default)
+  for _,p in ipairs({path,path..".bak"}) do
+    if fs.exists(p) then
+      local f=assert(fs.open(p,"r")); local data=textutils.unserialize(f.readAll()); f.close()
+      if type(data)=="table" then return data end
+    end
+  end
+  if fs.exists(path) or fs.exists(path..".bak") then error("Datos invalidos: "..path) end
+  return default
+end
+function M.save(path,data)
+  local f=assert(fs.open(path..".tmp","w")); f.write(textutils.serialize(data)); f.close()
+  if fs.exists(path..".bak") then fs.delete(path..".bak") end
+  if fs.exists(path) then fs.move(path,path..".bak") end
+  fs.move(path..".tmp",path)
+end
+function M.modem()
+  local n=M.config.modem
+  local function wireless(name)
+    if not peripheral.hasType(name,"modem") then return false end
+    local m=peripheral.wrap(name)
+    return m and m.isWireless()
+  end
+  if n=="" then
+    for _,side in ipairs({"left","right","top","bottom","front","back"}) do
+      if wireless(side) then n=side;break end
+    end
+    if n=="" then
+      for _,name in ipairs(peripheral.getNames()) do
+        if wireless(name) then n=name;break end
+      end
+    end
+  end
+  assert(n~="" and wireless(n),"Conecta un modem inalambrico y revisa modem al principio de startup.lua")
+  -- Solo Rednet inalambrico; el cable de inventarios no transporta mensajes.
+  rednet.close()
+  rednet.open(n)
+  print("Rednet inalambrico: "..n)
+end
+function M.send(id,msg) rednet.send(id,msg,M.config.protocol) end
+function M.clip(s,n) s=tostring(s or ""); return #s>n and s:sub(1,n-2)..".." or s end
+function M.inv(name)
+  assert(type(name)=="string" and name~="","Inventario sin configurar")
+  local v=peripheral.wrap(name)
+  assert(v and v.list and v.pushItems,"Inventario no conectado: "..name)
+  return v
+end
+function M.empty(name) return next(M.inv(name).list())==nil end
+function M.amount(name,coins)
+  local a=0
+  for _,v in pairs(M.inv(name).list()) do a=a+(coins[v.name] or 0)*v.count end
+  return a
+end
+function M.items(names)
+  local counts={}
+  for _,n in ipairs(names) do for _,v in pairs(M.inv(n).list()) do counts[v.name]=(counts[v.name] or 0)+v.count end end
+  return counts
+end
+function M.copy(t) return textutils.unserialize(textutils.serialize(t)) end
+return M
+
+end)()
+
+local MB_UI=(function()
+local C=MB_COMMON
+local U={}
+U.colors={bg=0x171C1A,panel=0x282E29,cream=0xFCF2D9,muted=0xB9BDB2,red=0xB83229,green=0x28724A,yellow=0xF5BE53,white=0xFFFFFF,black=0x171C1A,gray=0x555D56}
+local function rgb(c) return math.floor(c/65536)%256,math.floor(c/256)%256,c%256 end
+local function chooseGPU()
+  if C.config.gpu~="" then
+    local g=peripheral.wrap(C.config.gpu);assert(g and g.createDisplay,"GPU configurada no valida");return g
+  end
+  for _,side in ipairs({"left","right","top","bottom","front","back"}) do
+    if peripheral.hasType(side,"directgpu") then return peripheral.wrap(side) end
+  end
+  local found={peripheral.find("directgpu")}
+  assert(#found==1,"Conecta exactamente una DirectGPU o configura gpu arriba")
+  return found[1]
+end
+function U.new(interactive)
+  assert(not U.active,"Ya hay una pantalla abierta")
+  local gpu=chooseGPU()
+  local d=C.config.display;local mode=d.mode or "gui";local id
+  if mode=="gui" then
+    -- Firma explicita del modo GUI usada en WorldOS, sin autodeteccion.
+    local w,h=tonumber(d.width) or 640,tonumber(d.height) or 360
+    assert(w>=320 and h>=240 and w<=640 and h<=480,"Resolucion GUI fuera del limite seguro")
+    id=gpu.createDisplay("gui",w,h)
+  elseif mode=="monitor" then
+    -- Las coordenadas evitan explorar el mundo o coger otro monitor por error.
+    assert(type(d.x)=="number" and type(d.y)=="number" and type(d.z)=="number" and (d.facing=="north" or d.facing=="south" or d.facing=="east" or d.facing=="west"),"Configura coordenadas y facing de pantalla")
+    assert(type(d.blocksW)=="number" and type(d.blocksH)=="number" and d.blocksW>=1 and d.blocksH>=1 and d.blocksW<=4 and d.blocksH<=3 and d.blocksW%1==0 and d.blocksH%1==0,"Monitor maximo 4x3 bloques")
+    id=gpu.createDisplay(d.x,d.y,d.z,d.facing,d.blocksW,d.blocksH)
+  else error("display.mode debe ser gui o monitor") end
+  assert(type(id)=="number" and id>=0,"No se pudo crear pantalla DirectGPU")
+  -- Registrar inmediatamente el ID para poder liberarlo incluso si falla la inicializacion.
+  local s=setmetatable({gpu=gpu,id=id,buttons={},interactive=interactive~=false},{__index=U})
+  U.active=s
+  local info=gpu.getDisplayInfo(id)
+  assert(type(info)=="table","DirectGPU no devolvio informacion de pantalla")
+  s.w,s.h=math.floor(tonumber(info.pixelWidth) or 0),math.floor(tonumber(info.pixelHeight) or 0)
+  assert(s.w>=240 and s.h>=216 and s.w<=800 and s.h<=600,"Resolucion fisica fuera del limite. Reduce tamano del monitor")
+  s.scale=math.min(s.w/640,s.h/480)
+  s.ox=math.floor((s.w-640*s.scale)/2);s.oy=math.floor((s.h-480*s.scale)/2)
+  assert(s.scale>=0.45,"Pantalla demasiado pequena")
+  if gpu.enableMouseEvents then
+    if s.interactive then
+      local ok=pcall(gpu.enableMouseEvents,id,true,false)
+      if not ok then pcall(gpu.enableMouseEvents,id,true) end
+    else pcall(gpu.enableMouseEvents,id,false) end
+  end
+  if gpu.clearEvents then pcall(gpu.clearEvents,id) end
+  return s
+end
+function U.close()
+  local s=U.active
+  if not s then return true end
+  U.active=nil
+  if s.gpu.enableMouseEvents then pcall(s.gpu.enableMouseEvents,s.id,false) end
+  if s.gpu.clearEvents then pcall(s.gpu.clearEvents,s.id) end
+  if not s.gpu.removeDisplay then return false,"DirectGPU sin removeDisplay" end
+  local ok,value=pcall(s.gpu.removeDisplay,s.id)
+  return ok and value~=false,value
+end
+-- Generacion de comandos sin llamadas GPU. Solo se envia un frame si cambia su firma.
+function U:command(op,...)
+  local args={...}
+  local pieces={op}
+  for i=1,#args do local v=tostring(args[i]);pieces[#pieces+1]=#v..":"..v end
+  self.build[#self.build+1]={op=op,args=args}
+  self.sign[#self.sign+1]=table.concat(pieces,"|")
+end
+function U:rect(x,y,w,h,c)
+  local z=self.scale
+  local x1,y1=self.ox+math.floor(x*z),self.oy+math.floor(y*z)
+  local x2,y2=self.ox+math.floor((x+w)*z),self.oy+math.floor((y+h)*z)
+  x1,y1=math.max(0,x1),math.max(0,y1);x2,y2=math.min(self.w,x2),math.min(self.h,y2)
+  if x2>x1 and y2>y1 then self:command("fillRect",x1,y1,x2-x1,y2-y1,rgb(c)) end
+end
+function U:text(x,y,t,size,c,bold)
+  local z=self.scale
+  local px,py=self.ox+math.floor(x*z),self.oy+math.floor(y*z)
+  local fs=math.max(7,math.floor(size*z))
+  if px<0 or py<0 or px>=self.w or py+fs>self.h then return end
+  local str=tostring(t or ""):gsub("[\r\n\t]"," ")
+  -- Limite conservador de longitud y recorte al ancho del lienzo.
+  local max=math.max(0,math.min(100,math.floor((self.w-px)/(fs*0.65))))
+  if max<1 or str=="" then return end
+  if #str>max then str=str:sub(1,math.max(1,max-2))..(max>=3 and ".." or "") end
+  local r,g,b=rgb(c or self.colors.cream)
+  self:command("drawText",str,px,py,r,g,b,"Arial",fs,bold and "bold" or "plain")
+end
+function U:start(title,sub)
+  self.build={};self.sign={};self.buildButtons={}
+  self:command("clear",rgb(self.colors.bg))
+  self:rect(0,0,640,56,self.colors.red)
+  self:text(16,7,"MAX BURGUER",27,self.colors.cream,true)
+  self:text(346,20,title,15,self.colors.cream,true)
+  if sub then self:text(16,61,sub,14,self.colors.muted) end
+end
+function U:btn(x,y,w,h,label,fn,color,ink)
+  self:rect(x,y,w,h,color or self.colors.panel)
+  self:text(x+8,y+math.max(3,(h-18)/2),label,16,ink or self.colors.cream,true)
+  if fn then self.buildButtons[#self.buildButtons+1]={x=x,y=y,w=w,h=h,fn=fn} end
+end
+function U:finish()
+  local signature=table.concat(self.sign,"\n")
+  assert(#self.build<=320,"Demasiadas operaciones en una pantalla")
+  local frame={commands=self.build,signature=signature,buttons=self.buildButtons,index=1}
+  if self.inflight then
+    if signature==self.inflight.signature then
+      self.inflight.buttons=frame.buttons;self.pending=nil
+    else self.pending=frame end
+  elseif signature==self.shown then
+    self.pending=nil;self.buttons=frame.buttons
+  else self.pending=frame end
+end
+function U:present()
+  -- Solo desde un temporizador 0.25s. Como maximo 24 operaciones por ciclo,
+  -- incluido updateDisplay. El frame se publica una vez completo.
+  if not self.inflight then self.inflight=self.pending;self.pending=nil end
+  local f=self.inflight
+  if not f then return false end
+  local budget=24
+  while f.index<=#f.commands and budget>0 do
+    local cmd=f.commands[f.index]
+    self.gpu[cmd.op](self.id,table.unpack(cmd.args))
+    f.index=f.index+1;budget=budget-1
+  end
+  if f.index>#f.commands and budget>0 then
+    self.gpu.updateDisplay(self.id)
+    self.shown=f.signature;self.buttons=f.buttons;self.inflight=nil
+    return true
+  end
+  return false
+end
+function U:touch()
+  if not self.interactive or not self.gpu.pollEvent then return false end
+  local changed=false
+  for i=1,12 do
+    if self.gpu.hasEvents and not self.gpu.hasEvents(self.id) then break end
+    local e=self.gpu.pollEvent(self.id)
+    if not e then break end
+    local eventType=C.config.mouseEvent or "mouse_up"
+    -- Solo una accion en cada ciclo y nunca sobre una pantalla a medio componer.
+    if not changed and not self.pending and not self.inflight and e.type==eventType and
+      (e.button==nil or e.button==1) and type(e.x)=="number" and type(e.y)=="number" then
+      local x=(e.x-self.ox)/self.scale;local y=(e.y-self.oy)/self.scale
+      for j=#self.buttons,1,-1 do local b=self.buttons[j]
+        if x>=b.x and x<b.x+b.w and y>=b.y and y<b.y+b.h then b.fn();changed=true;break end
+      end
+    end
+  end
+  return changed
+end
+-- Iconos pixel art originales. Combinar lineas contiguas reduce llamadas.
+U.palette={["1"]=0xDF983B,["2"]=0x784128,["3"]=0x62A74B,["4"]=0xF3CC54,["5"]=0xC93637,["6"]=0xFFF4DC,["7"]=0x8BCBDD,["8"]=0xE98FA8,["9"]=0x343B3C}
+U.icons={
+ burger={"..1111..",".111111.","11111111",".333333.","22222222",".444444.","11111111",".111111."},
+ fries={".4.4.4..",".444444.","..4444..",".555555.",".555555.","..5555..","..5555..","..5555.."},
+ ice={"..6666..",".666666.","66666666",".888888.","..1111..","..1111..","...11...","...11..."},
+ drink={".....7..","..77777.",".666666.",".555555.",".555555.","..5555..","..5555..","..5555.."}
+}
+function U:icon(icon,x,y,size,custom)
+  local pattern=icon=="custom" and custom or self.icons[icon]
+  pattern=type(pattern)=="table" and pattern or self.icons.burger
+  local p=math.floor(size/8)
+  for j=1,8 do
+    local row=type(pattern[j])=="string" and pattern[j] or "........";local i=1
+    while i<=8 do
+      local ch=row:sub(i,i);local last=i
+      while last<8 and row:sub(last+1,last+1)==ch do last=last+1 end
+      local color=self.palette[ch]
+      if color then self:rect(x+(i-1)*p,y+(j-1)*p,(last-i+1)*p,p,color) end
+      i=last+1
+    end
+  end
+end
+return U
+
+end)()
+
+
+local function MB_MAIN()
+local C=MB_COMMON
+local S=MB_UI.new(false)
+local cfg=C.config;local p=S.colors
+C.modem()
+local orders={};local last=0;local page=1
+local function sync() C.send(cfg.serverId,{type="sync"}) end
+local function render()
+  local online=last>0 and os.epoch("utc")-last<7000
+  S:start("ESTADO DE PEDIDOS",online and "Consulta aqui tu numero de pedido" or "Sin conexion con el servidor")
+  S:rect(12,86,302,47,p.panel);S:rect(326,86,302,47,p.green)
+  S:text(22,99,"EN PREPARACION",21,p.yellow,true)
+  S:text(338,99,"LISTOS PARA RECOGER",20,p.cream,true)
+  local left,right={},{}
+  if online then for _,o in ipairs(orders) do
+    if o.status=="ready" then right[#right+1]=o
+    elseif o.status~="collected" and o.status~="cancelled" then left[#left+1]=o end
+  end end
+  local pages=math.max(1,math.ceil(math.max(#left,#right)/6));if page>pages then page=1 end
+  for i=1,6 do
+    local l=left[(page-1)*6+i];local r=right[(page-1)*6+i];local y=144+(i-1)*47
+    if l then S:rect(12,y,302,42,p.panel);S:text(26,y+3,string.format("#%03d",l.id),29,p.yellow,true)
+      if l.status=="review" then S:text(148,y+13,"AVISAR PERSONAL",12,p.yellow,true) end
+    end
+    if r then S:rect(326,y,302,42,0x235139);S:text(340,y+3,string.format("#%03d",r.id),29,0x9FE5AD,true);S:text(471,y+12,"Kiosco "..r.kiosk,15,p.cream) end
+  end
+  if online and #left==0 then S:text(24,154,"Sin pedidos",19,p.muted)end
+  if online and #right==0 then S:text(338,154,"Sin pedidos listos",19,p.muted)end
+  S:text(14,450,"MAX BURGUER   |   Gracias por tu pedido",17,p.muted)
+  S:text(574,450,page.."/"..pages,14,p.muted)
+  S:finish()
+end
+sync()
+local t=os.startTimer(0.25);local n=0;local dirty=true
+while true do
+  local e,a,b,c=os.pullEvent()
+  if e=="rednet_message" and a==cfg.serverId and c==cfg.protocol and type(b)=="table" and b.type=="state" and type(b.orders)=="table" then
+    orders=b.orders;last=os.epoch("utc");dirty=true
+  elseif e=="timer" and a==t then
+    n=n+1
+    if n%12==0 then sync();dirty=true end
+    if n%36==0 then page=page+1;dirty=true end
+    if dirty then render();dirty=false end
+    S:present()
+    t=os.startTimer(0.25)
+  end
+end
+
+end
+
+-- El modo seguro es deliberado: un fallo nativo puede congelar TODO Minecraft.
+-- El marcador persiste si no termina limpiamente. No se toca la GPU al arrancar.
+local function MB_BOOT()
+  local command=MB_ARG
+  local marker="maxburguer.gpu.running"
+  if command=="seguro" then print("Modo seguro: no se ha llamado a DirectGPU.");return end
+  if command=="desbloquear" then
+    if fs.exists(marker) then fs.delete(marker) end
+    print("Marcador borrado. Haz una copia del mundo antes de ejecutar startup prueba.");return
+  end
+  if command~="prueba" and command~="iniciar" and not (command==nil and MB_CONFIG.autoStart) then
+    print("MAX BURGUER - inicio seguro. No se ha abierto DirectGPU.")
+    print("1. startup perifericos")
+    print("2. startup prueba  (una pantalla durante 4 s)")
+    print("3. startup iniciar (aplicacion completa)")
+    print("Autoarranque configurable: autoStart en el inicio del archivo.")
+    return
+  end
+  if fs.exists(marker) then
+    print("ATENCION: quedo una sesion GPU sin cerrar.")
+    print("No se intentara abrir otra pantalla.")
+    print("Tras cerrar Minecraft y comprobar el mundo: startup desbloquear")
+    return
+  end
+  if command==nil then print("MAX BURGUER - iniciando...");sleep(1) end
+  local f=assert(fs.open(marker,"w"));f.write("Max Burguer GPU: "..tostring(os.epoch("utc")));f.close()
+  local ok,err=pcall(function()
+    if command=="prueba" then
+      local s=MB_UI.new(false)
+      s:start("PRUEBA GPU","Si ves esta pantalla, la GPU ha respondido")
+      s:rect(40,120,560,130,0x28724A)
+      s:text(65,150,"DirectGPU  |  MAX BURGUER",30,s.colors.cream,true)
+      s:text(65,200,"La pantalla se cerrara automaticamente.",16,s.colors.cream)
+      s:finish();s:present()
+      sleep(4)
+    else MB_MAIN() end
+  end)
+  local clean,why=MB_UI.close()
+  if rednet and rednet.close then pcall(rednet.close) end
+  local terminated=not ok and tostring(err):find("Terminated",1,true)
+  if clean and (ok or terminated) then
+    if fs.exists(marker) then fs.delete(marker) end
+  else
+    print("No se ha limpiado el marcador de seguridad.")
+    print(tostring(not ok and err or why))
+    print("No reabras DirectGPU hasta revisar el problema.")
+  end
+  if ok and clean and command=="prueba" then print("Prueba grafica completada. Ejecuta startup iniciar solo si Minecraft responde bien.") end
+end
+MB_BOOT()
