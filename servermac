@@ -1,0 +1,532 @@
+-- MAX BURGUER | SERVIDOR | Minecraft 1.21.1 NeoForge
+-- Requiere CC:Tweaked, DirectGPU y Lightman's Currency.
+-- Copia este archivo al ordenador correspondiente como startup.lua.
+-- Edita la configuracion justo debajo: edit startup.lua
+-- Para mostrar IDs y perifericos: startup perifericos
+-- Usa Ctrl+T para detener el programa.
+-- DirectGPU recomendado 1.0.25+, red cableada de confianza.
+-- Para monitor manual, usa display={x=100,y=64,z=20,facing="north",blocksW=4,blocksH=3}.
+-- Las coordenadas, los inventarios y los IDs dependen de tu mundo.
+-- En kiosks, configura ID del kiosco y barriles de pago/recogida.
+-- En monitors, configura el ID del monitor. Caja y stock deben ser privados.
+-- Los objetos iniciales son ejemplos; cambia sus IDs desde Productos.
+-- Verifica las denominaciones de Lightman's Currency de tu servidor.
+-- Ante un pago en revision, revisa los inventarios antes de cerrar.
+
+local MB_CONFIG = {
+  serverId=os.getComputerID(), -- ID automatico del servidor
+  modem="", gpu="", -- vacio = detectar automaticamente
+  display={width=640,height=480}, -- DirectGPU 1.0.25+, resolucion solicitada
+  protocol="maxburguer.v1",
+  -- SOLO servidor: nombres de inventario de la red cableada
+  treasury="minecraft:barrel_0",
+  stock={"minecraft:chest_0"},
+  kiosks={
+    [1]={label="Kiosco 1",payment="minecraft:barrel_1",pickup="minecraft:barrel_2"},
+    -- [4]={label="Kiosco 2",payment="minecraft:barrel_3",pickup="minecraft:barrel_4"},
+  },
+  -- ID del monitor de pedidos. Solo puede consultar.
+  monitors={[2]=true},
+  defaultMode="manual", -- "manual" o "auto"
+  enableAuto=true, enableManual=true,
+  coins={
+    ["lightmanscurrency:coin_copper"]=1,
+    ["lightmanscurrency:coin_iron"]=10,
+    ["lightmanscurrency:coin_gold"]=100,
+    ["lightmanscurrency:coin_emerald"]=1000,
+    ["lightmanscurrency:coin_diamond"]=10000,
+    ["lightmanscurrency:coin_netherite"]=100000,
+  },
+  -- Objetos de ejemplo VANILLA: cambialos por la comida real en el servidor.
+  initialProducts={
+    {id=1,name="Hamburguesa",item="minecraft:cooked_beef",price=10,icon="burger",enabled=true},
+    {id=2,name="Patatas fritas",item="minecraft:baked_potato",price=5,icon="fries",enabled=true},
+    {id=3,name="Helado",item="minecraft:snowball",price=4,icon="ice",enabled=true},
+    {id=4,name="Bebida",item="minecraft:honey_bottle",price=3,icon="drink",enabled=true},
+  }
+}
+
+-- Diagnostico opcional, sin entrar en la aplicacion.
+if (...) == "perifericos" then
+  print("ID de este ordenador: "..os.getComputerID())
+  for _,n in ipairs(peripheral.getNames()) do
+    local types={peripheral.getType(n)}
+    print(n.."  ["..table.concat(types,", ").."]")
+    if peripheral.hasType(n,"inventory") then
+      for slot,item in pairs(peripheral.wrap(n).list()) do print("  "..slot..": "..item.name.." x"..item.count) end
+    end
+  end
+  return
+end
+
+local MB_COMMON=(function()
+local M={}
+M.config=MB_CONFIG
+function M.load(path,default)
+  for _,p in ipairs({path,path..".bak"}) do
+    if fs.exists(p) then
+      local f=assert(fs.open(p,"r")); local data=textutils.unserialize(f.readAll()); f.close()
+      if type(data)=="table" then return data end
+    end
+  end
+  if fs.exists(path) or fs.exists(path..".bak") then error("Datos invalidos: "..path) end
+  return default
+end
+function M.save(path,data)
+  local f=assert(fs.open(path..".tmp","w")); f.write(textutils.serialize(data)); f.close()
+  if fs.exists(path..".bak") then fs.delete(path..".bak") end
+  if fs.exists(path) then fs.move(path,path..".bak") end
+  fs.move(path..".tmp",path)
+end
+function M.modem()
+  local n=M.config.modem
+  if n=="" then
+    for _,v in ipairs(peripheral.getNames()) do
+      if peripheral.hasType(v,"modem") and not peripheral.wrap(v).isWireless() then n=v;break end
+    end
+  end
+  if n=="" then error("Conecta un modem cableado y activalo.") end
+  rednet.open(n)
+end
+function M.send(id,msg) rednet.send(id,msg,M.config.protocol) end
+function M.clip(s,n) s=tostring(s or ""); return #s>n and s:sub(1,n-2)..".." or s end
+function M.inv(name)
+  assert(type(name)=="string" and name~="","Inventario sin configurar")
+  local v=peripheral.wrap(name)
+  assert(v and v.list and v.pushItems,"Inventario no conectado: "..name)
+  return v
+end
+function M.empty(name) return next(M.inv(name).list())==nil end
+function M.amount(name,coins)
+  local a=0
+  for _,v in pairs(M.inv(name).list()) do a=a+(coins[v.name] or 0)*v.count end
+  return a
+end
+function M.items(names)
+  local counts={}
+  for _,n in ipairs(names) do for _,v in pairs(M.inv(n).list()) do counts[v.name]=(counts[v.name] or 0)+v.count end end
+  return counts
+end
+function M.copy(t) return textutils.unserialize(textutils.serialize(t)) end
+return M
+
+end)()
+
+local MB_UI=(function()
+local C=MB_COMMON
+local U={}
+U.colors={bg=0x171C1A,panel=0x282E29,cream=0xFCF2D9,muted=0xB9BDB2,red=0xB83229,green=0x28724A,yellow=0xF5BE53,white=0xFFFFFF,black=0x171C1A,gray=0x555D56}
+function U.new()
+  local gpu
+  if C.config.gpu~="" then gpu=peripheral.wrap(C.config.gpu)
+  else
+    for _,side in ipairs({"left","right","top","bottom","front","back"}) do
+      if peripheral.hasType(side,"directgpu") then gpu=peripheral.wrap(side);break end
+    end
+    if not gpu then
+      local found={peripheral.find("directgpu")}
+      assert(#found<=1,"Hay varios GPU en red. Especifica gpu en config.lua")
+      gpu=found[1]
+    end
+  end
+  assert(gpu,"No se detecta DirectGPU.")
+  local d=C.config.display; local id
+  if d.x then id=gpu.createDisplay(d.x,d.y,d.z,d.facing,d.blocksW,d.blocksH)
+  else
+    local ok,v=pcall(gpu.autoDetectAndCreateDisplay,d.width,d.height)
+    if ok and type(v)=="number" and v>=0 then id=v else id=gpu.autoDetectAndCreateDisplay() end
+  end
+  assert(type(id)=="number" and id>=0,"No se pudo crear pantalla DirectGPU")
+  if gpu.enableMouseEvents then pcall(gpu.enableMouseEvents,id,true) end
+  local info=gpu.getDisplayInfo(id)
+  local s={gpu=gpu,id=id,w=info.pixelWidth,h=info.pixelHeight,buttons={}}
+  s.scale=math.min(s.w/640,s.h/480); s.ox=math.floor((s.w-640*s.scale)/2); s.oy=math.floor((s.h-480*s.scale)/2)
+  assert(s.scale>=0.45,"Monitor demasiado pequeno. Usa al menos 320x240.")
+  return setmetatable(s,{__index=U})
+end
+local function rgb(c) return math.floor(c/65536)%256,math.floor(c/256)%256,c%256 end
+function U:rect(x,y,w,h,c)
+  local z=self.scale
+  self.gpu.fillRect(self.id,self.ox+math.floor(x*z),self.oy+math.floor(y*z),math.max(1,math.floor(w*z)),math.max(1,math.floor(h*z)),rgb(c))
+end
+function U:text(x,y,t,size,c,bold)
+  local z=self.scale; local r,g,b=rgb(c or self.colors.cream)
+  self.gpu.drawText(self.id,tostring(t),self.ox+math.floor(x*z),self.oy+math.floor(y*z),r,g,b,"Arial",math.max(7,math.floor(size*z)),bold and "bold" or "plain")
+end
+function U:start(title,sub)
+  self.buttons={}
+  self.gpu.clear(self.id,rgb(self.colors.bg))
+  self:rect(0,0,640,56,self.colors.red)
+  self:text(16,7,"MAX BURGUER",27,self.colors.cream,true)
+  self:text(346,20,title,15,self.colors.cream,true)
+  if sub then self:text(16,61,sub,14,self.colors.muted) end
+end
+function U:btn(x,y,w,h,label,fn,color,ink)
+  self:rect(x,y,w,h,color or self.colors.panel)
+  self:text(x+8,y+math.max(3,(h-18)/2),label,16,ink or self.colors.cream,true)
+  if fn then table.insert(self.buttons,{x=x,y=y,w=w,h=h,fn=fn}) end
+end
+function U:finish() self.gpu.updateDisplay(self.id) end
+function U:touch()
+  if not self.gpu.hasEvents(self.id) then return false end
+  local e=self.gpu.pollEvent(self.id)
+  if e and (e.type=="mouse_click" or e.type=="touch") and e.x and e.y then
+    local x=(e.x-self.ox)/self.scale;local y=(e.y-self.oy)/self.scale
+    for i=#self.buttons,1,-1 do local b=self.buttons[i];if x>=b.x and x<b.x+b.w and y>=b.y and y<b.y+b.h then b.fn();return true end end
+  end
+  return false
+end
+-- Iconos pixel art originales, 8x8. '.' es transparente.
+U.palette={["1"]=0xDF983B,["2"]=0x784128,["3"]=0x62A74B,["4"]=0xF3CC54,["5"]=0xC93637,["6"]=0xFFF4DC,["7"]=0x8BCBDD,["8"]=0xE98FA8,["9"]=0x343B3C}
+U.icons={
+ burger={"..1111..",".111111.","11111111",".333333.","22222222",".444444.","11111111",".111111."},
+ fries={".4.4.4..",".444444.","..4444..",".555555.",".555555.","..5555..","..5555..","..5555.."},
+ ice={"..6666..",".666666.","66666666",".888888.","..1111..","..1111..","...11...","...11..."},
+ drink={".....7..","..77777.",".666666.",".555555.",".555555.","..5555..","..5555..","..5555.."}
+}
+function U:icon(icon,x,y,size,custom)
+  local pattern=icon=="custom" and custom or self.icons[icon]
+  pattern=pattern or self.icons.burger
+  local p=math.floor(size/8)
+  for j=1,8 do local row=pattern[j] or "........";for i=1,8 do
+    local color=self.palette[row:sub(i,i)];if color then self:rect(x+(i-1)*p,y+(j-1)*p,p,p,color) end
+  end end
+end
+return U
+
+end)()
+
+local MB_ENGINE=(function()
+local M={}
+-- Seleccion determinista por denominacion; valores de cadena divisible.
+local function slots(items,coins)
+  local a={}
+  for slot,v in pairs(items) do if coins[v.name] then a[#a+1]={slot=slot,name=v.name,count=v.count,value=coins[v.name]} end end
+  table.sort(a,function(a,b) if a.value==b.value then return a.slot<b.slot end return a.value>b.value end)
+  return a
+end
+function M.exact(items,coins,amount)
+  local plan={}
+  for _,v in ipairs(slots(items,coins)) do
+    local n=math.min(v.count,math.floor(amount/v.value))
+    if n>0 then plan[#plan+1]={slot=v.slot,name=v.name,count=n};amount=amount-n*v.value end
+  end
+  if amount==0 then return plan end
+  return nil
+end
+function M.payment(deposit,till,coins,price)
+  local p=M.exact(deposit,coins,price)
+  if p then return p,{},0 end
+  -- Probar una moneda de mayor valor y completar la parte restante.
+  -- No se aceptan sobrepagos sin cambio exacto disponible.
+  local candidates=slots(deposit,coins)
+  local best,bchange,bexcess
+  for _,v in ipairs(candidates) do
+    local remainder={}
+    for s,i in pairs(deposit) do remainder[s]={name=i.name,count=i.count} end
+    remainder[v.slot].count=remainder[v.slot].count-1
+    local plan={{slot=v.slot,name=v.name,count=1}}
+    local remaining=price-v.value
+    if remaining>0 then
+      for _,t in ipairs(slots(remainder,coins)) do
+        local n=math.min(t.count,math.floor(remaining/t.value))
+        if n>0 then plan[#plan+1]={slot=t.slot,name=t.name,count=n};remaining=remaining-n*t.value;remainder[t.slot].count=remainder[t.slot].count-n end
+      end
+      if remaining>0 then
+        local extra
+        for _,t in ipairs(slots(remainder,coins)) do if t.count>0 and t.value>=remaining then extra=t end end
+        if extra then plan[#plan+1]={slot=extra.slot,name=extra.name,count=1};remaining=remaining-extra.value end
+      end
+    end
+    if remaining<=0 then
+      local excess=-remaining;local change=M.exact(till,coins,excess)
+      if change and (not bexcess or excess<bexcess) then best,bchange,bexcess=plan,change,excess end
+    end
+  end
+  return best,bchange,bexcess
+end
+function M.quote(products,cart)
+  if type(cart)~="table" then return nil,"Carrito invalido" end
+  local total,lines,units=0,{},0
+  local map={};for _,p in ipairs(products) do map[p.id]=p end
+  for id,n in pairs(cart) do
+    local p=map[tonumber(id)]
+    if not p or not p.enabled or type(n)~="number" or n~=math.floor(n) or n<1 or n>64 then return nil,"Producto o cantidad invalida" end
+    units=units+n; total=total+p.price*n
+    lines[#lines+1]={id=p.id,name=p.name,item=p.item,qty=n,price=p.price}
+  end
+  if units<1 or units>64 or total>1000000 then return nil,"Entre 1 y 64 productos por pedido" end
+  table.sort(lines,function(a,b) return a.id<b.id end)
+  return {total=total,lines=lines}
+end
+function M.required(lines)
+  local a={};for _,l in ipairs(lines) do a[l.item]=(a[l.item] or 0)+l.qty end;return a
+end
+function M.has(counts,needed)
+  for n,c in pairs(needed) do if (counts[n] or 0)<c then return false,n end end;return true
+end
+return M
+
+end)()
+
+-- Aplicacion principal
+local C=MB_COMMON
+local E=MB_ENGINE
+local U=MB_UI
+local cfg=C.config
+assert(os.getComputerID()==cfg.serverId,"Configura serverId con el ID de este ordenador")
+assert(cfg.defaultMode=="auto" and cfg.enableAuto or cfg.defaultMode=="manual" and cfg.enableManual,"Modo predeterminado desactivado")
+local used={}
+local function reserve(name)
+  assert(type(name)=="string" and name~="" and not used[name],"Inventario repetido o sin configurar: "..tostring(name))
+  used[name]=true
+end
+reserve(cfg.treasury)
+for _,n in ipairs(cfg.stock) do reserve(n) end
+for id,k in pairs(cfg.kiosks) do
+  assert(type(id)=="number" and id~=cfg.serverId and not cfg.monitors[id],"ID de kiosco repetido")
+  reserve(k.payment);reserve(k.pickup)
+end
+local denoms={}
+for _,v in pairs(cfg.coins) do assert(type(v)=="number" and v>=1 and v==math.floor(v),"Valor de moneda invalido");denoms[#denoms+1]=v end
+table.sort(denoms)
+for i=2,#denoms do assert(denoms[i]%denoms[i-1]==0,"Las denominaciones deben ser divisibles") end
+C.modem()
+local screen=U.new()
+local db=C.load("maxburguer.db",{products=C.copy(cfg.initialProducts),orders={},nextOrder=1,nextProduct=5,revenue=0})
+local function save() C.save("maxburguer.db",db) end
+for _,o in ipairs(db.orders) do
+  if o.status=="paying" or o.status=="delivering" then o.status="review";o.note="Reinicio durante movimiento. Revisar inventarios." end
+end
+save()
+local function order(id) for _,o in ipairs(db.orders) do if o.id==id then return o end end end
+local function active(k)
+  for i=#db.orders,1,-1 do local o=db.orders[i];if o.kiosk==k and o.status~="collected" and o.status~="cancelled" then return o end end
+end
+local function knownToken(k,t)
+  for _,o in ipairs(db.orders) do if o.kiosk==k and o.token==t then return o end end
+end
+local function transfer(src,dst,plan)
+  local inv=C.inv(src)
+  for _,v in ipairs(plan) do
+    local current=inv.list()[v.slot]
+    assert(current and current.name==v.name and current.count>=v.count,"Contenido cambiado en "..src)
+    local moved=inv.pushItems(dst,v.slot,v.count)
+    assert(moved==v.count,"Transferencia incompleta "..src.." -> "..dst)
+  end
+end
+local function mark(o,state,note)
+  o.status=state;o.note=note or "";save()
+end
+local function auto(o)
+  if o.status~="auto_wait" then return end
+  local k=cfg.kiosks[o.kiosk];if not k then return end
+  local ok,err=pcall(function()
+    mark(o,"delivering","Trasladando comida")
+    for item,n in pairs(o.remaining) do
+      for _,src in ipairs(cfg.stock) do
+        local inv=C.inv(src)
+        for slot,v in pairs(inv.list()) do
+          if v.name==item and n>0 then
+            local moved=inv.pushItems(k.pickup,slot,math.min(n,v.count))
+            n=n-moved;o.remaining[item]=n;save()
+          end
+        end
+      end
+    end
+    for _,n in pairs(o.remaining) do if n>0 then mark(o,"auto_wait","Faltan existencias o espacio");return end end
+    mark(o,"ready","Recoge comida y cambio")
+  end)
+  if not ok then mark(o,"review",tostring(err)) end
+end
+local function checkout(kid,msg)
+  local k=cfg.kiosks[kid]
+  if type(msg.token)~="string" or #msg.token>96 then return false,"Solicitud invalida" end
+  local old=knownToken(kid,msg.token)
+  if old then return true,old end
+  if active(kid) then return false,"Hay un pedido pendiente; recoge o consulta al personal" end
+  local quote,err=E.quote(db.products,msg.cart);if not quote then return false,err end
+  if msg.total~=quote.total then return false,"El precio cambio. Actualiza el carrito." end
+  if (msg.mode~="auto" and msg.mode~="manual") or (msg.mode=="auto" and not cfg.enableAuto) or (msg.mode=="manual" and not cfg.enableManual) then return false,"Modo no disponible" end
+  if not C.empty(k.pickup) then return false,"Vacia la bandeja inferior antes de pagar" end
+  if msg.mode=="auto" then
+    local ok,item=E.has(C.items(cfg.stock),E.required(quote.lines));if not ok then return false,"Sin stock: "..item end
+  end
+  local deposit=C.inv(k.payment).list();local cash=C.inv(cfg.treasury).list()
+  local p,ch,ex=E.payment(deposit,cash,cfg.coins,quote.total)
+  if not p then return false,"Introduce el importe exacto o monedas con cambio disponible" end
+  local o={id=db.nextOrder,kiosk=kid,token=msg.token,lines=quote.lines,total=quote.total,mode=msg.mode,
+    status="paying",remaining=E.required(quote.lines),change=ex,paid=false,time=os.epoch("utc"),
+    paymentPlan=p,changePlan=ch,note="Pago iniciado"}
+  db.nextOrder=db.nextOrder+1;db.orders[#db.orders+1]=o;save()
+  local ok,failure=pcall(function()
+    -- Cobrar primero. Las monedas para cambio se toman de la caja original,
+    -- verificando los slots antes de transferir.
+    transfer(k.payment,cfg.treasury,p)
+    transfer(cfg.treasury,k.pickup,ch)
+  end)
+  if not ok then mark(o,"review","Pago incompleto; no reintentar: "..tostring(failure));return true,o end
+  o.paid=true;db.revenue=db.revenue+o.total
+  mark(o,msg.mode=="auto" and "auto_wait" or "preparing","Pago confirmado")
+  if o.mode=="auto" then auto(o) end
+  return true,o
+end
+local function snapshot(kid)
+  local k=cfg.kiosks[kid]
+  local data={type="state",products=db.products,mode=cfg.defaultMode,enableAuto=cfg.enableAuto,enableManual=cfg.enableManual}
+  if k then
+    data.active=active(kid)
+    local ok,v=pcall(C.amount,k.payment,cfg.coins);data.balance=ok and v or 0
+    data.error=not ok and tostring(v) or nil
+    local a,b=pcall(C.items,cfg.stock);data.stock=a and b or {}
+  else
+    data.orders={}
+    for i=1,#db.orders do local o=db.orders[i]
+      if o.status~="cancelled" and o.status~="collected" then data.orders[#data.orders+1]={id=o.id,status=o.status,mode=o.mode,kiosk=o.kiosk} end
+    end
+  end
+  return data
+end
+local function handle(id,msg)
+  if type(msg)~="table" or (not cfg.kiosks[id] and not cfg.monitors[id]) then return end
+  if msg.type=="sync" then C.send(id,snapshot(id))
+  elseif msg.type=="checkout" and cfg.kiosks[id] then
+    local ok,accepted,res=pcall(checkout,id,msg)
+    if not ok then C.send(id,{type="result",token=msg.token,ok=false,error="Error de periferico: "..tostring(accepted)})
+    else C.send(id,{type="result",token=msg.token,ok=accepted,order=accepted and res or nil,error=not accepted and res or nil}) end
+    C.send(id,snapshot(id))
+  end
+end
+local function periodic()
+  for _,o in ipairs(db.orders) do
+    if o.status=="auto_wait" then auto(o)
+    elseif o.status=="ready" then
+      local k=cfg.kiosks[o.kiosk];if k then local ok,v=pcall(C.empty,k.pickup);if ok and v then mark(o,"collected","Recogido") end end
+    end
+  end
+end
+-- Panel de administracion.
+local p=screen.colors;local tab="orders";local page=1;local edit=nil;local focus=nil;local brush="1";local message="";local detail=nil;local detailPage=1
+local function setTab(t) tab=t;page=1;edit=nil;detail=nil;focus=nil;message="" end
+local function openProduct(v)
+  edit=v and C.copy(v) or {id=db.nextProduct,name="",item="",price="",icon="burger",enabled=true}
+  edit.price=tostring(edit.price);focus="name";tab="edit";message=""
+end
+local function commit()
+  local price=tonumber(edit.price)
+  if #edit.name<1 or #edit.name>32 or #edit.item>100 or not edit.item:match("^[%w_]+:[%w_./-]+$") or not price or price<1 or price>100000 or price~=math.floor(price) or cfg.coins[edit.item] then message="Nombre, ID o precio invalido";return end
+  edit.price=price
+  local found=false
+  for i,v in ipairs(db.products) do if v.id==edit.id then db.products[i]=edit;found=true end end
+  if not found then db.products[#db.products+1]=edit;db.nextProduct=db.nextProduct+1 end
+  save();setTab("products")
+end
+local function render()
+  screen:start("ADMINISTRACION","Servidor #"..os.getComputerID().."  |  Ingresos: "..db.revenue.." c")
+  screen:btn(12,86,140,32,"Pedidos",function()setTab("orders")end,tab=="orders" and p.green or p.panel)
+  screen:btn(160,86,140,32,"Productos",function()setTab("products")end,tab=="products" and p.green or p.panel)
+  screen:btn(308,86,140,32,"Informacion",function()setTab("info")end,tab=="info" and p.green or p.panel)
+  screen:btn(456,86,172,32,"Actualizar",function()end,p.panel)
+  if tab=="products" then
+    screen:btn(12,126,180,35,"+ Nuevo producto",function()openProduct(nil)end,p.green)
+    for i=(page-1)*5+1,math.min(page*5,#db.products) do
+      local v=db.products[i];local y=170+((i-1)%5)*48
+      screen:rect(12,y,616,43,p.panel);screen:icon(v.icon,20,y+5,32,v.custom)
+      screen:text(60,y+5,C.clip(v.name,23).."  /  "..v.price.." c",16,p.cream,true)
+      screen:text(60,y+24,C.clip(v.item,44),11,p.muted)
+      screen:btn(480,y+3,140,36,v.enabled and "Editar" or "Desactivado",function()openProduct(v)end,p.gray)
+    end
+  elseif tab=="edit" then
+    local fields={{"name","Nombre"},{"item","ID del objeto"},{"price","Precio en cobre"}}
+    for i,f in ipairs(fields) do local y=130+(i-1)*52
+      screen:text(12,y,f[2],13,p.muted)
+      screen:btn(12,y+15,322,32,C.clip(edit[f[1]],34)..(focus==f[1] and "_" or ""),function()focus=f[1]end,focus==f[1] and p.gray or p.panel)
+    end
+    screen:text(12,291,"Escribe en el teclado del ordenador",11,p.muted)
+    screen:btn(12,310,148,34,edit.enabled and "Activo" or "Inactivo",function()edit.enabled=not edit.enabled end,p.gray)
+    screen:btn(170,310,164,34,"Guardar",commit,p.green)
+    screen:btn(12,354,148,34,"Volver",function()setTab("products")end,p.panel)
+    screen:btn(170,354,164,34,"Desactivar",function()
+      if edit.id<db.nextProduct then edit.enabled=false;commit() else setTab("products") end
+    end,p.red)
+    local icons={"burger","fries","ice","drink","custom"}
+    for i,ic in ipairs(icons) do local x=348+((i-1)%5)*55
+      screen:btn(x,130,50,45,"",function()edit.icon=ic;if ic=="custom" and not edit.custom then edit.custom={"........","........","........","........","........","........","........","........"} end end,edit.icon==ic and p.green or p.panel)
+      if ic=="custom" and not edit.custom then screen:text(x+13,138,"+",25,p.cream,true) else screen:icon(ic,x+9,136,32,edit.custom) end
+    end
+    screen:text(348,182,"Editor de icono 8 x 8",14,p.muted)
+    if edit.icon=="custom" then
+      for y=1,8 do for x=1,8 do
+        local c=edit.custom[y]:sub(x,x);local xx=348+(x-1)*24;local yy=206+(y-1)*24
+        screen:btn(xx,yy,22,22,"",function()local row=edit.custom[y];edit.custom[y]=row:sub(1,x-1)..brush..row:sub(x+1)end,U.palette[c] or p.gray)
+      end end
+      for i=1,10 do local b=i==10 and "." or tostring(i);local x=552+((i-1)%3)*24;local y=206+math.floor((i-1)/3)*26
+        screen:btn(x,y,22,24,brush==b and "*" or "",function()brush=b end,U.palette[b] or p.gray)
+      end
+    end
+  elseif tab=="orders" then
+    local list={};for i=#db.orders,1,-1 do local o=db.orders[i];if o.status~="collected" and o.status~="cancelled" then list[#list+1]=o end end
+    if detail then
+      local o=order(detail);screen:text(12,128,string.format("Pedido #%03d | Kiosco %d | %s",o.id,o.kiosk,o.status),22,p.cream,true)
+      for i=(detailPage-1)*6+1,math.min(detailPage*6,#o.lines) do local l=o.lines[i]
+        screen:text(16,164+((i-1)%6)*26,l.qty.." x "..C.clip(l.name,25),16,p.cream)
+      end
+      if #o.lines>6 then
+        screen:btn(320,306,70,26,"<",function()detailPage=math.max(1,detailPage-1)end)
+        screen:text(402,310,detailPage.."/"..math.ceil(#o.lines/6),14,p.muted)
+        screen:btn(480,306,70,26,">",function()detailPage=math.min(math.ceil(#o.lines/6),detailPage+1)end)
+      end
+      screen:text(16,340,C.clip(o.note,64),13,p.yellow)
+      if o.status=="preparing" then
+        screen:btn(12,365,260,36,"Verificar y marcar listo",function()
+          local ok,yes=pcall(function()return E.has(C.items({cfg.kiosks[o.kiosk].pickup}),E.required(o.lines))end)
+          if ok and yes then mark(o,"ready","Entrega manual lista");message="" else message="Falta colocar comida en la bandeja" end
+        end,p.green)
+      elseif o.status=="auto_wait" then screen:btn(12,365,260,36,"Reintentar automatico",function()auto(o)end,p.green)
+      elseif o.status=="review" then
+        screen:btn(12,365,260,36,"Cerrar tras revision manual",function()mark(o,"cancelled","Cerrado por administrador; verificar devolucion");detail=nil end,p.red)
+      end
+      screen:btn(430,365,198,36,"Volver",function()detail=nil end)
+    else
+      if #list==0 then screen:text(16,156,"No hay pedidos activos",24,p.muted) end
+      for i=(page-1)*6+1,math.min(page*6,#list) do local o=list[i];local y=130+((i-1)%6)*45
+        screen:rect(12,y,616,40,p.panel)
+        screen:text(22,y+8,string.format("#%03d   K%d   %s   %d c",o.id,o.kiosk,o.status,o.total),17,p.cream,true)
+        screen:btn(490,y+3,130,34,"Detalle",function()detail=o.id;detailPage=1 end,p.gray)
+      end
+    end
+  elseif tab=="info" then
+    screen:text(12,136,"Pedidos registrados: "..#db.orders,19,p.cream)
+    screen:text(12,170,"Ingresos cobrados: "..db.revenue.." c",19,p.cream)
+    local ok,v=pcall(C.amount,cfg.treasury,cfg.coins)
+    screen:text(12,204,C.clip(ok and ("Caja: "..v.." c") or tostring(v),60),16,p.yellow)
+    local y=242;for id,k in pairs(cfg.kiosks) do if y<410 then screen:text(12,y,"Kiosco #"..id.."  "..C.clip(k.label,28),16,p.muted);y=y+30 end end
+  end
+  if (tab=="products" or (tab=="orders" and not detail)) then
+    screen:btn(12,425,110,30,"< Anterior",function()page=math.max(1,page-1)end)
+    screen:text(137,430,"Pag "..page,15,p.muted)
+    screen:btn(235,425,120,30,"Siguiente >",function()
+      local count=#db.products
+      local per=5
+      if tab=="orders" then count=0;per=6;for _,o in ipairs(db.orders) do if o.status~="collected" and o.status~="cancelled" then count=count+1 end end end
+      if page*per<count then page=page+1 end
+    end)
+  end
+  screen:text(12,460,C.clip(message,75),13,p.yellow)
+  screen:finish()
+end
+local tick=os.startTimer(0.10);local cycles=0
+render()
+while true do
+  local e,a,b,c=os.pullEvent()
+  if e=="rednet_message" and c==cfg.protocol then
+    local ok,err=pcall(handle,a,b);if not ok then message=tostring(err) end;render()
+  elseif e=="timer" and a==tick then
+    cycles=cycles+1;local click=screen:touch()
+    if cycles%20==0 then local ok,err=pcall(periodic);if not ok then message=tostring(err) end;render() elseif click then render() end
+    tick=os.startTimer(0.10)
+  elseif tab=="edit" and focus and e=="char" then edit[focus]=edit[focus]..a;render()
+  elseif tab=="edit" and focus and e=="paste" then edit[focus]=edit[focus]..a;render()
+  elseif tab=="edit" and focus and e=="key" and a==keys.backspace then edit[focus]=edit[focus]:sub(1,-2);render()
+  end
+end
