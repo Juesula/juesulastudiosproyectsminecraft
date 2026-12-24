@@ -15,15 +15,17 @@
 -- Los inventarios siguen por cable.
 -- Rednet no autentica ni cifra mensajes. Usa una red/servidor de confianza.
 -- Las coordenadas, los inventarios y los IDs dependen de tu mundo.
--- Configura serverId con el numero que muestra "id" en el servidor.
+-- serverId=nil detecta el servidor; fija el ID si hay varios restaurantes.
 -- Solo necesita modem inalambrico para mensajes; los inventarios de pago/recogida
 -- se conectan por cable al servidor (el ordenador cliente no necesita ese cable).
 
 local MB_ARG = (...)
 local MB_CONFIG = {
   autoStart=true, -- iniciar automaticamente al encender
+  frameInterval=0.10, -- minimo 0.10 s, subir a 0.25 si hay lag
+  drawBudget=40, -- operaciones maximas por ciclo (24 para modo conservador)
   mouseEvent="auto", -- mouse_click en monitor, mouse_up en GUI; configurable
-  serverId=0, -- CAMBIAR por el ID real del ordenador servidor
+  serverId=nil, -- detectar servidor de forma automatica
   modem="", gpu="", -- modem inalambrico y GPU: autodetectar si vacio
   display={mode="auto",monitorName="",width=640,height=360}, -- monitorName opcional
   protocol="maxburguer.v1",
@@ -43,6 +45,7 @@ if MB_ARG == "perifericos" then
   return
 end
 
+local MB_FRAME=math.max(0.10,math.min(0.50,tonumber(MB_CONFIG.frameInterval) or 0.10))
 local MB_COMMON=(function()
 local M={}
 M.config=MB_CONFIG
@@ -257,12 +260,12 @@ function U:finish()
   else self.pending=frame end
 end
 function U:present()
-  -- Solo desde un temporizador 0.25s. Como maximo 24 operaciones por ciclo,
+  -- Solo desde el temporizador MB_FRAME. Presupuesto configurable limitado,
   -- incluido updateDisplay. El frame se publica una vez completo.
   if not self.inflight then self.inflight=self.pending;self.pending=nil end
   local f=self.inflight
   if not f then return false end
-  local budget=24
+  local budget=math.max(8,math.min(40,math.floor(tonumber(C.config.drawBudget) or 40)))
   while f.index<=#f.commands and budget>0 do
     local cmd=f.commands[f.index]
     self.gpu[cmd.op](self.id,table.unpack(cmd.args))
@@ -307,21 +310,61 @@ function U:icon(icon,x,y,size,custom)
   local pattern=icon=="custom" and custom or self.icons[icon]
   pattern=type(pattern)=="table" and pattern or self.icons.burger
   local p=math.floor(size/8)
+  local runs,previous={},{}
   for j=1,8 do
-    local row=type(pattern[j])=="string" and pattern[j] or "........";local i=1
+    local row=type(pattern[j])=="string" and pattern[j] or "........";local i=1;local current={}
     while i<=8 do
       local ch=row:sub(i,i);local last=i
       while last<8 and row:sub(last+1,last+1)==ch do last=last+1 end
       local color=self.palette[ch]
-      if color then self:rect(x+(i-1)*p,y+(j-1)*p,(last-i+1)*p,p,color) end
+      if color then
+        local key=i..":"..last..":"..ch
+        local r=previous[key]
+        if r then r.h=r.h+1 else r={x=i,y=j,w=last-i+1,h=1,color=color};runs[#runs+1]=r end
+        current[key]=r
+      end
       i=last+1
     end
+    previous=current
   end
+  for _,r in ipairs(runs) do self:rect(x+(r.x-1)*p,y+(r.y-1)*p,r.w*p,r.h*p,r.color) end
 end
 return U
 
 end)()
 
+
+-- Descubrimiento por Rednet sin llamadas bloqueantes. Una vez seleccionado,
+-- no se cambia a otro servidor automaticamente durante la sesion.
+local MB_LINK={}
+function MB_LINK.new(role)
+  local cfg=MB_COMMON.config
+  local self={role=role,server=type(cfg.serverId)=="number" and cfg.serverId or nil,last=0,lastSync=0}
+  function self:online()return self.last>0 and os.epoch("utc")-self.last<7000 end
+  function self:sync(force)
+    local now=os.epoch("utc")
+    if self.lastSync>0 and now-self.lastSync<(force and 700 or 1800) then return end
+    self.lastSync=now
+    if self.server~=nil then MB_COMMON.send(self.server,{type="sync",role=role})
+    else rednet.broadcast({type="discover",role=role},cfg.protocol) end
+  end
+  function self:send(m)
+    if self.server==nil then return false end
+    m.role=role;MB_COMMON.send(self.server,m);return true
+  end
+  function self:accept(sender,msg,protocol)
+    if protocol~=cfg.protocol or type(msg)~="table" or msg.role~=role or msg.server~=sender then return false end
+    if msg.type~="state" and msg.type~="result" and msg.type~="worker_result" then return false end
+    if self.server==nil then
+      if msg.type~="state" then return false end
+      self.server=sender
+      print("Servidor Max Burguer detectado #"..sender)
+    end
+    if self.server~=sender then return false end
+    self.last=os.epoch("utc");return true
+  end
+  return self
+end
 
 local function MB_MAIN()
 local C=MB_COMMON
@@ -330,19 +373,22 @@ local cfg=C.config
 C.modem()
 local screen=U.new();local p=screen.colors
 local id=os.getComputerID()
-local state={products={},balance=0,mode=cfg.defaultMode,enableManual=true,enableAuto=true,stock={}}
+local state={products={},balance=0,mode=cfg.defaultMode,enableManual=true,enableAuto=true,registered=false}
 local cart={};local page=1;local cartPage=1;local mode=nil;local view="menu";local note=""
 local pending=C.load("maxburguer.pending",{request=nil,counter=0})
-local seen=0;local lastResult=nil;local lastSend=0;local lastSync=0
-local function sync()
-  local now=os.epoch("utc")
-  if lastSync==0 or now-lastSync>=2000 then lastSync=now;C.send(cfg.serverId,{type="sync"}) end
-end
+local link=MB_LINK.new("kiosk")
+-- Una solicitud pendiente solo puede reenviarse al servidor que la recibio.
+if pending.request and type(pending.serverId)=="number" then link.server=pending.serverId end
+local lastResult=nil;local lastSend=0
+local function sync()link:sync()end
 local function sendPending()
   local now=os.epoch("utc")
-  if pending.request and (lastSend==0 or now-lastSend>=2500) then lastSend=now;C.send(cfg.serverId,pending.request) end
+  if pending.request and link.server~=nil and (lastSend==0 or now-lastSend>=2500) then
+    if pending.serverId and pending.serverId~=link.server then return end
+    lastSend=now;link:send(pending.request)
+  end
 end
-local function online() return seen>0 and os.epoch("utc")-seen<7000 end
+local function online()return link:online()end
 local function productList()
   local a={};for _,v in ipairs(state.products) do if v.enabled then a[#a+1]=v end end;return a
 end
@@ -357,15 +403,16 @@ end
 local function sendOrder()
   if pending.request then sendPending();return end
   if not online() or units()==0 then note="Sin conexion o carrito vacio";return end
+  if not state.registered then note="Configura kiosks["..id.."] en el servidor";return end
   if state.balance<total() then note="Introduce mas monedas en el barril";return end
-  pending.counter=pending.counter+1
+  pending.counter=pending.counter+1;pending.serverId=link.server
   pending.request={type="checkout",token=id..":"..os.epoch("utc")..":"..pending.counter,cart=C.copy(cart),total=total(),mode=mode or state.mode}
   C.save("maxburguer.pending",pending);sendPending()
   note="Verificando pago; no retires las monedas"
 end
 local labels={paying="Verificando pago",preparing="En preparacion manual",auto_wait="Preparando entrega automatica",delivering="Entregando",ready="LISTO PARA RECOGER",review="Avisar al personal",collected="Pedido recogido",cancelled="Pedido cerrado"}
 local function render()
-  local a=state.active;screen:start("AUTOSERVICIO","Kiosco #"..id.."   |   "..(online() and "Conectado" or "Sin conexion"))
+  local a=state.active;screen:start("AUTOSERVICIO","Kiosco #"..id.."   |   "..(online() and ("Servidor #"..tostring(link.server)..(state.registered and " | Conectado" or " | Solo catalogo")) or "Buscando servidor..."))
   if a then
     screen:text(24,104,"TU PEDIDO",22,p.muted,true)
     screen:text(24,137,string.format("#%03d",a.id),72,p.yellow,true)
@@ -403,12 +450,12 @@ local function render()
     screen:btn(251,365,180,35,"Manual",state.enableManual and function()mode="manual"end or nil,chosen=="manual" and p.green or p.gray)
     screen:btn(441,365,185,35,"Automatico",state.enableAuto and function()mode="auto"end or nil,chosen=="auto" and p.green or p.gray)
     screen:btn(14,408,170,42,"Vaciar carrito",function()cart={};cartPage=1 end,p.panel)
-    screen:btn(194,408,432,42,"PAGAR   "..total().." c",sendOrder,(online() and state.balance>=total() and units()>0) and p.green or p.gray)
+    screen:btn(194,408,432,42,"PAGAR   "..total().." c",sendOrder,(online() and state.registered and state.balance>=total() and units()>0) and p.green or p.gray)
   else
     screen:text(14,83,"ELIGE TUS PRODUCTOS",23,p.cream,true)
     local products=productList()
     local maxPage=math.max(1,math.ceil(#products/4));page=math.min(page,maxPage)
-    if #products==0 then screen:text(16,150,"Esperando catalogo del servidor...",21,p.muted) end
+    if #products==0 then screen:text(16,150,online() and "No hay productos activos en el servidor" or "Buscando catalogo del servidor...",21,p.muted) end
     for i=(page-1)*4+1,math.min(page*4,#products) do
       local v=products[i];local pos=(i-1)%4;local x=14+(pos%2)*310;local y=120+math.floor(pos/2)*126
       screen:rect(x,y,302,118,p.panel);screen:icon(v.icon,x+10,y+12,80,v.custom)
@@ -427,35 +474,34 @@ local function render()
   screen:finish()
 end
 sync();sendPending()
-local tick=os.startTimer(0.25);local cycles=0;local dirty=true
+local tick=os.startTimer(MB_FRAME);local lastRefresh=0;local dirty=true
 while true do
   local e,a,b,c=os.pullEvent()
-  if e=="rednet_message" and a==cfg.serverId and c==cfg.protocol and type(b)=="table" then
-    seen=os.epoch("utc")
+  if e=="rednet_message" and link:accept(a,b,c) then
     if b.type=="state" and type(b.products)=="table" and type(b.balance)=="number" then
       state=b
       if not mode or (mode=="auto" and not state.enableAuto) or (mode=="manual" and not state.enableManual) then mode=state.mode end
       local allowed={};for _,v in ipairs(state.products) do if v.enabled then allowed[v.id]=true end end
       for pid in pairs(cart) do if not allowed[pid] then cart[pid]=nil end end
       if pending.request and state.active and state.active.token==pending.request.token then
-        pending.request=nil;C.save("maxburguer.pending",pending);cart={};view="menu";note=""
+        pending.request=nil;pending.serverId=nil;C.save("maxburguer.pending",pending);cart={};view="menu";note=""
       end
       if lastResult and not state.active then note="Pedido #"..lastResult.." registrado";lastResult=nil end
     elseif b.type=="result" and pending.request and b.token==pending.request.token then
-      pending.request=nil;C.save("maxburguer.pending",pending)
+      pending.request=nil;pending.serverId=nil;C.save("maxburguer.pending",pending)
       if b.ok then state.active=b.order;lastResult=b.order.id;cart={};view="menu";note=""
       else note=C.clip(b.error or "Pago rechazado",77);view="cart" end
       sync()
     end
     dirty=true
   elseif e=="timer" and a==tick then
-    cycles=cycles+1
     if screen:touch() then dirty=true end
-    if cycles%12==0 then sync();dirty=true end
-    if cycles%20==0 and pending.request then sendPending();dirty=true end
+    local now=os.epoch("utc")
+    if now-lastRefresh>=2000 then lastRefresh=now;sync();dirty=true end
+    if pending.request and now-lastSend>=4000 then sendPending();dirty=true end
     if dirty then render();dirty=false end
     screen:present()
-    tick=os.startTimer(0.25)
+    tick=os.startTimer(MB_FRAME)
   end
 end
 
