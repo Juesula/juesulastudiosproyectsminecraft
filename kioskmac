@@ -5,12 +5,14 @@
 -- Para mostrar IDs y perifericos: startup perifericos
 -- Usa Ctrl+T para detener el programa.
 -- DirectGPU recomendado 1.0.25+, Rednet inalambrico; usa un entorno de confianza.
--- IMPORTANTE: autoStart=false evita activar DirectGPU al encender.
--- Ejecuta startup prueba primero EN UNA COPIA DEL MUNDO; luego startup iniciar.
--- Si quieres arranque automatico, activa autoStart=true solo tras comprobarlo.
+-- Autoarranque activado. El marcador de seguridad bloquea reinicios tras fallos.
+-- startup prueba: prueba grafica corta. startup seguro: no abre DirectGPU.
+-- Para desactivar el autoarranque, cambia autoStart=false.
 -- Para monitor fisico usa display={mode="monitor",x=100,y=64,z=20,facing="north",blocksW=4,blocksH=3}.
--- El modo por defecto GUI abre la pantalla grafica del propio ordenador.
--- No se usa autodeteccion de pantallas. Los inventarios siguen por cable.
+-- Modo auto: monitor conectado si hay uno identificable; si no, GUI del ordenador.
+-- Si hay varios monitores, configura display.monitorName="monitor_0" o el lado.
+-- Se identifica un monitor por nombre. No se hace una busqueda GPU sin objetivo.
+-- Los inventarios siguen por cable.
 -- Rednet no autentica ni cifra mensajes. Usa una red/servidor de confianza.
 -- Las coordenadas, los inventarios y los IDs dependen de tu mundo.
 -- Configura serverId con el numero que muestra "id" en el servidor.
@@ -19,11 +21,11 @@
 
 local MB_ARG = (...)
 local MB_CONFIG = {
-  autoStart=false, -- activar SOLO despues de comprobar el funcionamiento
-  mouseEvent="mouse_up", -- usar mouse_click si tu version no entrega mouse_up
+  autoStart=true, -- iniciar automaticamente al encender
+  mouseEvent="auto", -- mouse_click en monitor, mouse_up en GUI; configurable
   serverId=0, -- CAMBIAR por el ID real del ordenador servidor
   modem="", gpu="", -- modem inalambrico y GPU: autodetectar si vacio
-  display={mode="gui",width=640,height=360},
+  display={mode="auto",monitorName="",width=640,height=360}, -- monitorName opcional
   protocol="maxburguer.v1",
   defaultMode="manual",
 }
@@ -123,11 +125,44 @@ local function chooseGPU()
   assert(#found==1,"Conecta exactamente una DirectGPU o configura gpu arriba")
   return found[1]
 end
+local function connectedMonitor(d)
+  if d.monitorName and d.monitorName~="" then
+    assert(peripheral.hasType(d.monitorName,"monitor"),"Monitor configurado no conectado: "..d.monitorName)
+    return d.monitorName
+  end
+  local localMonitors,remote={},{}
+  local sides={left=true,right=true,top=true,bottom=true,front=true,back=true}
+  for _,side in ipairs({"left","right","top","bottom","front","back"}) do
+    if peripheral.hasType(side,"monitor") then localMonitors[#localMonitors+1]=side end
+  end
+  if #localMonitors==1 then return localMonitors[1] end
+  if #localMonitors>1 then
+    print("Varios monitores locales. Configura display.monitorName; usando GUI.")
+    return nil
+  end
+  for _,name in ipairs(peripheral.getNames()) do
+    if not sides[name] and peripheral.hasType(name,"monitor") then remote[#remote+1]=name end
+  end
+  if #remote==1 then return remote[1] end
+  if #remote>1 then print("Varios monitores de red. Configura display.monitorName; usando GUI.") end
+  return nil
+end
 function U.new(interactive)
   assert(not U.active,"Ya hay una pantalla abierta")
   local gpu=chooseGPU()
-  local d=C.config.display;local mode=d.mode or "gui";local id
-  if mode=="gui" then
+  local d=C.config.display;local mode=d.mode or "auto";local id;local monitorName
+  if mode=="auto" then
+    monitorName=connectedMonitor(d)
+    mode=monitorName and "named_monitor" or "gui"
+  end
+  if mode=="named_monitor" then
+    assert(type(gpu.autoDetectAndCreateDisplay)=="function","Esta version no admite monitor por nombre; usa display.mode=monitor con coordenadas")
+    -- Una sola llamada nombrada, sin un segundo intento si falla.
+    -- API documentada en los ejemplos oficiales de DirectGPU.
+    print("DirectGPU en monitor: "..monitorName)
+    id=gpu.autoDetectAndCreateDisplay(monitorName)
+  elseif mode=="gui" then
+    print("DirectGPU en GUI del ordenador")
     -- Firma explicita del modo GUI usada en WorldOS, sin autodeteccion.
     local w,h=tonumber(d.width) or 640,tonumber(d.height) or 360
     assert(w>=320 and h>=240 and w<=640 and h<=480,"Resolucion GUI fuera del limite seguro")
@@ -137,10 +172,10 @@ function U.new(interactive)
     assert(type(d.x)=="number" and type(d.y)=="number" and type(d.z)=="number" and (d.facing=="north" or d.facing=="south" or d.facing=="east" or d.facing=="west"),"Configura coordenadas y facing de pantalla")
     assert(type(d.blocksW)=="number" and type(d.blocksH)=="number" and d.blocksW>=1 and d.blocksH>=1 and d.blocksW<=4 and d.blocksH<=3 and d.blocksW%1==0 and d.blocksH%1==0,"Monitor maximo 4x3 bloques")
     id=gpu.createDisplay(d.x,d.y,d.z,d.facing,d.blocksW,d.blocksH)
-  else error("display.mode debe ser gui o monitor") end
+  else error("display.mode debe ser auto, gui o monitor") end
   assert(type(id)=="number" and id>=0,"No se pudo crear pantalla DirectGPU")
   -- Registrar inmediatamente el ID para poder liberarlo incluso si falla la inicializacion.
-  local s=setmetatable({gpu=gpu,id=id,buttons={},interactive=interactive~=false},{__index=U})
+  local s=setmetatable({gpu=gpu,id=id,buttons={},interactive=interactive~=false,mode=mode},{__index=U})
   U.active=s
   local info=gpu.getDisplayInfo(id)
   assert(type(info)=="table","DirectGPU no devolvio informacion de pantalla")
@@ -247,7 +282,8 @@ function U:touch()
     if self.gpu.hasEvents and not self.gpu.hasEvents(self.id) then break end
     local e=self.gpu.pollEvent(self.id)
     if not e then break end
-    local eventType=C.config.mouseEvent or "mouse_up"
+    local eventType=C.config.mouseEvent or "auto"
+    if eventType=="auto" then eventType=self.mode=="gui" and "mouse_up" or "mouse_click" end
     -- Solo una accion en cada ciclo y nunca sobre una pantalla a medio componer.
     if not changed and not self.pending and not self.inflight and e.type==eventType and
       (e.button==nil or e.button==1) and type(e.x)=="number" and type(e.y)=="number" then
@@ -440,7 +476,7 @@ local function MB_BOOT()
     print("1. startup perifericos")
     print("2. startup prueba  (una pantalla durante 4 s)")
     print("3. startup iniciar (aplicacion completa)")
-    print("Autoarranque opcional: autoStart=true al principio.")
+    print("Autoarranque configurable: autoStart en el inicio del archivo.")
     return
   end
   if fs.exists(marker) then
@@ -449,6 +485,7 @@ local function MB_BOOT()
     print("Tras cerrar Minecraft y comprobar el mundo: startup desbloquear")
     return
   end
+  if command==nil then print("MAX BURGUER - iniciando...");sleep(1) end
   local f=assert(fs.open(marker,"w"));f.write("Max Burguer GPU: "..tostring(os.epoch("utc")));f.close()
   local ok,err=pcall(function()
     if command=="prueba" then
