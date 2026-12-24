@@ -1,0 +1,309 @@
+-- MAX BURGUER | KIOSCO | Minecraft 1.21.1 NeoForge
+-- Requiere CC:Tweaked, DirectGPU y Lightman's Currency.
+-- Copia este archivo al ordenador correspondiente como startup.lua.
+-- Edita la configuracion justo debajo: edit startup.lua
+-- Para mostrar IDs y perifericos: startup perifericos
+-- Usa Ctrl+T para detener el programa.
+-- DirectGPU recomendado 1.0.25+, Rednet inalambrico; usa un entorno de confianza.
+-- Para monitor manual, usa display={x=100,y=64,z=20,facing="north",blocksW=4,blocksH=3}.
+-- Las coordenadas, los inventarios y los IDs dependen de tu mundo.
+-- Configura serverId con el numero que muestra "id" en el servidor.
+-- Solo necesita modem inalambrico para mensajes; los inventarios de pago/recogida
+-- se conectan por cable al servidor (el ordenador cliente no necesita ese cable).
+
+local MB_CONFIG = {
+  serverId=0, -- CAMBIAR por el ID real del ordenador servidor
+  modem="", gpu="", -- modem inalambrico y GPU: autodetectar si vacio
+  display={width=640,height=480},
+  protocol="maxburguer.v1",
+  defaultMode="manual",
+}
+
+-- Diagnostico opcional, sin entrar en la aplicacion.
+if (...) == "perifericos" then
+  print("ID de este ordenador: "..os.getComputerID())
+  for _,n in ipairs(peripheral.getNames()) do
+    local types={peripheral.getType(n)}
+    print(n.."  ["..table.concat(types,", ").."]")
+    if peripheral.hasType(n,"inventory") then
+      for slot,item in pairs(peripheral.wrap(n).list()) do print("  "..slot..": "..item.name.." x"..item.count) end
+    end
+  end
+  return
+end
+
+local MB_COMMON=(function()
+local M={}
+M.config=MB_CONFIG
+function M.load(path,default)
+  for _,p in ipairs({path,path..".bak"}) do
+    if fs.exists(p) then
+      local f=assert(fs.open(p,"r")); local data=textutils.unserialize(f.readAll()); f.close()
+      if type(data)=="table" then return data end
+    end
+  end
+  if fs.exists(path) or fs.exists(path..".bak") then error("Datos invalidos: "..path) end
+  return default
+end
+function M.save(path,data)
+  local f=assert(fs.open(path..".tmp","w")); f.write(textutils.serialize(data)); f.close()
+  if fs.exists(path..".bak") then fs.delete(path..".bak") end
+  if fs.exists(path) then fs.move(path,path..".bak") end
+  fs.move(path..".tmp",path)
+end
+function M.modem()
+  local n=M.config.modem
+  local function wireless(name)
+    if not peripheral.hasType(name,"modem") then return false end
+    local m=peripheral.wrap(name)
+    return m and m.isWireless()
+  end
+  if n=="" then
+    for _,side in ipairs({"left","right","top","bottom","front","back"}) do
+      if wireless(side) then n=side;break end
+    end
+    if n=="" then
+      for _,name in ipairs(peripheral.getNames()) do
+        if wireless(name) then n=name;break end
+      end
+    end
+  end
+  assert(n~="" and wireless(n),"Conecta un modem inalambrico y revisa modem al principio de startup.lua")
+  -- Solo Rednet inalambrico; el cable de inventarios no transporta mensajes.
+  rednet.close()
+  rednet.open(n)
+  print("Rednet inalambrico: "..n)
+end
+function M.send(id,msg) rednet.send(id,msg,M.config.protocol) end
+function M.clip(s,n) s=tostring(s or ""); return #s>n and s:sub(1,n-2)..".." or s end
+function M.inv(name)
+  assert(type(name)=="string" and name~="","Inventario sin configurar")
+  local v=peripheral.wrap(name)
+  assert(v and v.list and v.pushItems,"Inventario no conectado: "..name)
+  return v
+end
+function M.empty(name) return next(M.inv(name).list())==nil end
+function M.amount(name,coins)
+  local a=0
+  for _,v in pairs(M.inv(name).list()) do a=a+(coins[v.name] or 0)*v.count end
+  return a
+end
+function M.items(names)
+  local counts={}
+  for _,n in ipairs(names) do for _,v in pairs(M.inv(n).list()) do counts[v.name]=(counts[v.name] or 0)+v.count end end
+  return counts
+end
+function M.copy(t) return textutils.unserialize(textutils.serialize(t)) end
+return M
+
+end)()
+
+local MB_UI=(function()
+local C=MB_COMMON
+local U={}
+U.colors={bg=0x171C1A,panel=0x282E29,cream=0xFCF2D9,muted=0xB9BDB2,red=0xB83229,green=0x28724A,yellow=0xF5BE53,white=0xFFFFFF,black=0x171C1A,gray=0x555D56}
+function U.new()
+  local gpu
+  if C.config.gpu~="" then gpu=peripheral.wrap(C.config.gpu)
+  else
+    for _,side in ipairs({"left","right","top","bottom","front","back"}) do
+      if peripheral.hasType(side,"directgpu") then gpu=peripheral.wrap(side);break end
+    end
+    if not gpu then
+      local found={peripheral.find("directgpu")}
+      assert(#found<=1,"Hay varios GPU en red. Especifica gpu al principio de startup.lua")
+      gpu=found[1]
+    end
+  end
+  assert(gpu,"No se detecta DirectGPU.")
+  local d=C.config.display; local id
+  if d.x then id=gpu.createDisplay(d.x,d.y,d.z,d.facing,d.blocksW,d.blocksH)
+  else
+    local ok,v=pcall(gpu.autoDetectAndCreateDisplay,d.width,d.height)
+    if ok and type(v)=="number" and v>=0 then id=v else id=gpu.autoDetectAndCreateDisplay() end
+  end
+  assert(type(id)=="number" and id>=0,"No se pudo crear pantalla DirectGPU")
+  if gpu.enableMouseEvents then pcall(gpu.enableMouseEvents,id,true) end
+  local info=gpu.getDisplayInfo(id)
+  local s={gpu=gpu,id=id,w=info.pixelWidth,h=info.pixelHeight,buttons={}}
+  s.scale=math.min(s.w/640,s.h/480); s.ox=math.floor((s.w-640*s.scale)/2); s.oy=math.floor((s.h-480*s.scale)/2)
+  assert(s.scale>=0.45,"Monitor demasiado pequeno. Usa al menos 320x240.")
+  return setmetatable(s,{__index=U})
+end
+local function rgb(c) return math.floor(c/65536)%256,math.floor(c/256)%256,c%256 end
+function U:rect(x,y,w,h,c)
+  local z=self.scale
+  self.gpu.fillRect(self.id,self.ox+math.floor(x*z),self.oy+math.floor(y*z),math.max(1,math.floor(w*z)),math.max(1,math.floor(h*z)),rgb(c))
+end
+function U:text(x,y,t,size,c,bold)
+  local z=self.scale; local r,g,b=rgb(c or self.colors.cream)
+  self.gpu.drawText(self.id,tostring(t),self.ox+math.floor(x*z),self.oy+math.floor(y*z),r,g,b,"Arial",math.max(7,math.floor(size*z)),bold and "bold" or "plain")
+end
+function U:start(title,sub)
+  self.buttons={}
+  self.gpu.clear(self.id,rgb(self.colors.bg))
+  self:rect(0,0,640,56,self.colors.red)
+  self:text(16,7,"MAX BURGUER",27,self.colors.cream,true)
+  self:text(346,20,title,15,self.colors.cream,true)
+  if sub then self:text(16,61,sub,14,self.colors.muted) end
+end
+function U:btn(x,y,w,h,label,fn,color,ink)
+  self:rect(x,y,w,h,color or self.colors.panel)
+  self:text(x+8,y+math.max(3,(h-18)/2),label,16,ink or self.colors.cream,true)
+  if fn then table.insert(self.buttons,{x=x,y=y,w=w,h=h,fn=fn}) end
+end
+function U:finish() self.gpu.updateDisplay(self.id) end
+function U:touch()
+  if not self.gpu.hasEvents(self.id) then return false end
+  local e=self.gpu.pollEvent(self.id)
+  if e and (e.type=="mouse_click" or e.type=="touch") and e.x and e.y then
+    local x=(e.x-self.ox)/self.scale;local y=(e.y-self.oy)/self.scale
+    for i=#self.buttons,1,-1 do local b=self.buttons[i];if x>=b.x and x<b.x+b.w and y>=b.y and y<b.y+b.h then b.fn();return true end end
+  end
+  return false
+end
+-- Iconos pixel art originales, 8x8. '.' es transparente.
+U.palette={["1"]=0xDF983B,["2"]=0x784128,["3"]=0x62A74B,["4"]=0xF3CC54,["5"]=0xC93637,["6"]=0xFFF4DC,["7"]=0x8BCBDD,["8"]=0xE98FA8,["9"]=0x343B3C}
+U.icons={
+ burger={"..1111..",".111111.","11111111",".333333.","22222222",".444444.","11111111",".111111."},
+ fries={".4.4.4..",".444444.","..4444..",".555555.",".555555.","..5555..","..5555..","..5555.."},
+ ice={"..6666..",".666666.","66666666",".888888.","..1111..","..1111..","...11...","...11..."},
+ drink={".....7..","..77777.",".666666.",".555555.",".555555.","..5555..","..5555..","..5555.."}
+}
+function U:icon(icon,x,y,size,custom)
+  local pattern=icon=="custom" and custom or self.icons[icon]
+  pattern=pattern or self.icons.burger
+  local p=math.floor(size/8)
+  for j=1,8 do local row=pattern[j] or "........";for i=1,8 do
+    local color=self.palette[row:sub(i,i)];if color then self:rect(x+(i-1)*p,y+(j-1)*p,p,p,color) end
+  end end
+end
+return U
+
+end)()
+
+-- Aplicacion principal
+local C=MB_COMMON
+local U=MB_UI
+local cfg=C.config
+C.modem()
+local screen=U.new();local p=screen.colors
+local id=os.getComputerID()
+local state={products={},balance=0,mode=cfg.defaultMode,enableManual=true,enableAuto=true,stock={}}
+local cart={};local page=1;local cartPage=1;local mode=nil;local view="menu";local note=""
+local pending=C.load("maxburguer.pending",{request=nil,counter=0})
+local seen=0;local lastResult=nil
+local function sync() C.send(cfg.serverId,{type="sync"}) end
+local function online() return seen>0 and os.epoch("utc")-seen<7000 end
+local function productList()
+  local a={};for _,v in ipairs(state.products) do if v.enabled then a[#a+1]=v end end;return a
+end
+local function total()
+  local n=0;for _,v in ipairs(state.products) do n=n+v.price*(cart[v.id] or 0) end;return n
+end
+local function units()local n=0;for _,v in pairs(cart) do n=n+v end;return n end
+local function change(v,n)
+  if n>0 and units()>=64 then note="Maximo 64 articulos";return end
+  local q=(cart[v.id] or 0)+n;cart[v.id]=q>0 and q or nil
+end
+local function sendOrder()
+  if pending.request then C.send(cfg.serverId,pending.request);return end
+  if not online() or units()==0 then note="Sin conexion o carrito vacio";return end
+  if state.balance<total() then note="Introduce mas monedas en el barril";return end
+  pending.counter=pending.counter+1
+  pending.request={type="checkout",token=id..":"..os.epoch("utc")..":"..pending.counter,cart=C.copy(cart),total=total(),mode=mode or state.mode}
+  C.save("maxburguer.pending",pending);C.send(cfg.serverId,pending.request)
+  note="Verificando pago; no retires las monedas"
+end
+local labels={paying="Verificando pago",preparing="En preparacion manual",auto_wait="Preparando entrega automatica",delivering="Entregando",ready="LISTO PARA RECOGER",review="Avisar al personal",collected="Pedido recogido",cancelled="Pedido cerrado"}
+local function render()
+  local a=state.active;screen:start("AUTOSERVICIO","Kiosco #"..id.."   |   "..(online() and "Conectado" or "Sin conexion"))
+  if a then
+    screen:text(24,104,"TU PEDIDO",22,p.muted,true)
+    screen:text(24,137,string.format("#%03d",a.id),72,p.yellow,true)
+    screen:text(24,226,labels[a.status] or a.status,27,a.status=="ready" and 0x78E09B or p.cream,true)
+    screen:text(24,274,"Importe: "..a.total.." c   |   Cambio: "..(a.change or 0).." c",19,p.cream)
+    if a.status=="ready" then
+      screen:text(24,320,"Recoge la comida y el cambio en la bandeja inferior.",18,p.cream)
+    elseif a.status=="review" then screen:text(24,320,"No vuelvas a pagar. Contacta con el personal.",18,p.yellow)
+    else screen:text(24,320,"Espera a que tu numero aparezca como listo.",18,p.cream) end
+    screen:text(24,355,"Las monedas no utilizadas quedan en el barril.",16,p.muted)
+    screen:btn(24,410,300,42,"Actualizar estado",sync,p.panel)
+  elseif pending.request then
+    screen:text(24,122,"COMPROBANDO EL PAGO",28,p.yellow,true)
+    screen:text(24,178,"No introduzcas mas dinero ni retires monedas.",17,p.cream)
+    screen:text(24,213,"La solicitud se reenviara sin duplicar el pedido.",17,p.muted)
+    screen:btn(24,282,260,46,"Consultar pedido",sendOrder,p.green)
+  elseif view=="cart" then
+    local items={};for _,v in ipairs(productList()) do if cart[v.id] then items[#items+1]=v end end
+    screen:text(14,86,"TU CARRITO",24,p.cream,true)
+    screen:btn(476,80,150,34,"< Menu",function()view="menu"end)
+    for i=(cartPage-1)*4+1,math.min(cartPage*4,#items) do
+      local v=items[i];local y=119+((i-1)%4)*52
+      screen:rect(14,y,612,48,p.panel);screen:icon(v.icon,20,y+7,32,v.custom)
+      screen:text(63,y+7,C.clip(v.name,23),18,p.cream,true)
+      screen:text(335,y+9,(cart[v.id] or 0)*v.price.." c",16,p.yellow)
+      screen:btn(434,y+6,44,35,"-",function()change(v,-1);if cartPage>1 and #items-1<=(cartPage-1)*4 then cartPage=cartPage-1 end end)
+      screen:text(486,y+12,cart[v.id],17,p.cream,true)
+      screen:btn(554,y+6,60,35,"+",function()change(v,1)end,p.green)
+    end
+    screen:btn(14,330,92,29,"<",function()cartPage=math.max(1,cartPage-1)end)
+    screen:btn(115,330,92,29,">",function()if cartPage*4<#items then cartPage=cartPage+1 end end)
+    screen:text(227,335,"Total: "..total().." c",18,p.yellow,true)
+    screen:text(14,371,"Barril: "..state.balance.." c",18,p.cream,true)
+    local chosen=mode or state.mode
+    screen:btn(251,365,180,35,"Manual",state.enableManual and function()mode="manual"end or nil,chosen=="manual" and p.green or p.gray)
+    screen:btn(441,365,185,35,"Automatico",state.enableAuto and function()mode="auto"end or nil,chosen=="auto" and p.green or p.gray)
+    screen:btn(14,408,170,42,"Vaciar carrito",function()cart={};cartPage=1 end,p.panel)
+    screen:btn(194,408,432,42,"PAGAR   "..total().." c",sendOrder,(online() and state.balance>=total() and units()>0) and p.green or p.gray)
+  else
+    screen:text(14,83,"ELIGE TUS PRODUCTOS",23,p.cream,true)
+    local products=productList()
+    local maxPage=math.max(1,math.ceil(#products/4));page=math.min(page,maxPage)
+    if #products==0 then screen:text(16,150,"Esperando catalogo del servidor...",21,p.muted) end
+    for i=(page-1)*4+1,math.min(page*4,#products) do
+      local v=products[i];local pos=(i-1)%4;local x=14+(pos%2)*310;local y=120+math.floor(pos/2)*126
+      screen:rect(x,y,302,118,p.panel);screen:icon(v.icon,x+10,y+12,80,v.custom)
+      screen:text(x+100,y+12,C.clip(v.name,19),16,p.cream,true)
+      screen:text(x+100,y+39,v.price.." c",23,p.yellow,true)
+      screen:text(x+100,y+71,"Carrito: "..(cart[v.id] or 0),13,p.muted)
+      screen:btn(x+225,y+74,67,35,"+ Anadir",function()change(v,1)end,p.green)
+    end
+    screen:btn(14,374,88,32,"<",function()page=math.max(1,page-1)end)
+    screen:text(116,381,page.."/"..maxPage,15,p.muted)
+    screen:btn(170,374,88,32,">",function()page=math.min(maxPage,page+1)end)
+    screen:text(282,379,"Depositado: "..state.balance.." c",17,p.cream)
+    screen:btn(14,411,612,39,"VER CARRITO  ("..units()..")                 "..total().." c",function()view="cart";cartPage=1 end,p.green)
+  end
+  screen:text(14,460,C.clip(note~="" and note or (state.error or "Precios en monedas de cobre (c)"),77),12,p.yellow)
+  screen:finish()
+end
+sync();if pending.request then C.send(cfg.serverId,pending.request) end
+local tick=os.startTimer(0.10);local cycles=0
+render()
+while true do
+  local e,a,b,c=os.pullEvent()
+  if e=="rednet_message" and a==cfg.serverId and c==cfg.protocol and type(b)=="table" then
+    seen=os.epoch("utc")
+    if b.type=="state" then
+      state=b
+      if not mode or (mode=="auto" and not state.enableAuto) or (mode=="manual" and not state.enableManual) then mode=state.mode end
+      local allowed={};for _,v in ipairs(state.products) do if v.enabled then allowed[v.id]=true end end
+      for pid in pairs(cart) do if not allowed[pid] then cart[pid]=nil end end
+      if pending.request and state.active and state.active.token==pending.request.token then
+        pending.request=nil;C.save("maxburguer.pending",pending);cart={};view="menu";note=""
+      end
+      if lastResult and not state.active then note="Pedido #"..lastResult.." registrado";lastResult=nil end
+    elseif b.type=="result" and pending.request and b.token==pending.request.token then
+      pending.request=nil;C.save("maxburguer.pending",pending)
+      if b.ok then state.active=b.order;lastResult=b.order.id;cart={};view="menu";note=""
+      else note=C.clip(b.error or "Pago rechazado",77);view="cart" end
+      sync()
+    end
+    render()
+  elseif e=="timer" and a==tick then
+    cycles=cycles+1;local clicked=screen:touch()
+    if cycles%20==0 then sync();if pending.request then C.send(cfg.serverId,pending.request) end;render() elseif clicked then render() end
+    tick=os.startTimer(0.10)
+  end
+end
