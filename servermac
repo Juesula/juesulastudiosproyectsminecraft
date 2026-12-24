@@ -24,6 +24,8 @@
 local MB_ARG = (...)
 local MB_CONFIG = {
   autoStart=true, -- iniciar automaticamente al encender
+  frameInterval=0.10, -- minimo 0.10 s, subir a 0.25 si hay lag
+  drawBudget=40, -- operaciones maximas por ciclo (24 para modo conservador)
   mouseEvent="mouse_up", -- usar mouse_click si tu version no entrega mouse_up
   serverId=os.getComputerID(), -- ID automatico del servidor
   modem="", gpu="", -- modem inalambrico y GPU: autodetectar si vacio
@@ -40,6 +42,7 @@ local MB_CONFIG = {
   },
   -- ID del monitor de pedidos. Solo puede consultar.
   monitors={[2]=true},
+  workers={[3]=true}, -- IDs de ordenadores autorizados de cocina/personal
   defaultMode="manual", -- "manual" o "auto"
   enableAuto=true, enableManual=true,
   coins={
@@ -72,6 +75,7 @@ if MB_ARG == "perifericos" then
   return
 end
 
+local MB_FRAME=math.max(0.10,math.min(0.50,tonumber(MB_CONFIG.frameInterval) or 0.10))
 local MB_COMMON=(function()
 local M={}
 M.config=MB_CONFIG
@@ -253,12 +257,12 @@ function U:finish()
   else self.pending=frame end
 end
 function U:present()
-  -- Solo desde un temporizador 0.25s. Como maximo 24 operaciones por ciclo,
+  -- Solo desde el temporizador MB_FRAME. Presupuesto configurable limitado,
   -- incluido updateDisplay. El frame se publica una vez completo.
   if not self.inflight then self.inflight=self.pending;self.pending=nil end
   local f=self.inflight
   if not f then return false end
-  local budget=24
+  local budget=math.max(8,math.min(40,math.floor(tonumber(C.config.drawBudget) or 40)))
   while f.index<=#f.commands and budget>0 do
     local cmd=f.commands[f.index]
     self.gpu[cmd.op](self.id,table.unpack(cmd.args))
@@ -302,16 +306,24 @@ function U:icon(icon,x,y,size,custom)
   local pattern=icon=="custom" and custom or self.icons[icon]
   pattern=type(pattern)=="table" and pattern or self.icons.burger
   local p=math.floor(size/8)
+  local runs,previous={},{}
   for j=1,8 do
-    local row=type(pattern[j])=="string" and pattern[j] or "........";local i=1
+    local row=type(pattern[j])=="string" and pattern[j] or "........";local i=1;local current={}
     while i<=8 do
       local ch=row:sub(i,i);local last=i
       while last<8 and row:sub(last+1,last+1)==ch do last=last+1 end
       local color=self.palette[ch]
-      if color then self:rect(x+(i-1)*p,y+(j-1)*p,(last-i+1)*p,p,color) end
+      if color then
+        local key=i..":"..last..":"..ch
+        local r=previous[key]
+        if r then r.h=r.h+1 else r={x=i,y=j,w=last-i+1,h=1,color=color};runs[#runs+1]=r end
+        current[key]=r
+      end
       i=last+1
     end
+    previous=current
   end
+  for _,r in ipairs(runs) do self:rect(x+(r.x-1)*p,y+(r.y-1)*p,r.w*p,r.h*p,r.color) end
 end
 return U
 
@@ -503,36 +515,93 @@ local function checkout(kid,msg)
   if o.mode=="auto" then auto(o) end
   return true,o
 end
-local function snapshot(kid)
+local function workerAllowed(id)
+  return cfg.workers[id]==true and id~=cfg.serverId and not cfg.kiosks[id] and not cfg.monitors[id]
+end
+local function publicOrder(o,detail)
+  local r={id=o.id,status=o.status,mode=o.mode,kiosk=o.kiosk}
+  if detail then r.lines=o.lines;r.note=o.note;r.total=o.total;r.change=o.change;r.time=o.time end
+  return r
+end
+local stockCache,stockTime={},0
+local function stockSnapshot()
+  local now=os.epoch("utc")
+  if stockTime==0 or now-stockTime>=3000 then
+    local ok,v=pcall(C.items,cfg.stock)
+    stockCache=ok and v or {};stockTime=now
+  end
+  return stockCache
+end
+local function snapshot(kid,role)
   local k=cfg.kiosks[kid]
-  local data={type="state"}
-  if k then
+  local data={type="state",role=role,server=cfg.serverId}
+  if role=="kiosk" then
+    -- El catalogo siempre es consultable. Los pagos requieren kiosco registrado.
     data.products=db.products;data.mode=cfg.defaultMode;data.enableAuto=cfg.enableAuto;data.enableManual=cfg.enableManual
-    data.active=active(kid)
-    local ok,v=pcall(C.amount,k.payment,cfg.coins);data.balance=ok and v or 0
-    data.error=not ok and tostring(v) or nil
-  else
+    data.registered=k~=nil;data.balance=0
+    if k then
+      data.active=active(kid)
+      local ok,v=pcall(C.amount,k.payment,cfg.coins);data.balance=ok and v or 0
+      data.error=not ok and tostring(v) or nil
+    else data.error="Kiosco #"..kid.." sin configurar en servidor; solo catalogo" end
+  elseif role=="monitor" then
     data.orders={}
     for i=1,#db.orders do local o=db.orders[i]
-      if o.status~="cancelled" and o.status~="collected" then data.orders[#data.orders+1]={id=o.id,status=o.status,mode=o.mode,kiosk=o.kiosk} end
+      if o.status~="cancelled" and o.status~="collected" then data.orders[#data.orders+1]=publicOrder(o,false) end
+    end
+  elseif role=="worker" then
+    data.registered=workerAllowed(kid);data.orders={};data.products={};data.stock={}
+    if data.registered then
+      data.products=db.products;data.stock=stockSnapshot()
+      local closed=0
+      for i=#db.orders,1,-1 do local o=db.orders[i]
+        if o.status~="collected" and o.status~="cancelled" then data.orders[#data.orders+1]=publicOrder(o,true)
+        elseif closed<60 then closed=closed+1;data.orders[#data.orders+1]=publicOrder(o,true) end
+      end
     end
   end
   return data
 end
-local lastSync,lastCheckout={},{}
+local function workerReady(id,oid)
+  if not workerAllowed(id) then return false,"Trabajador no autorizado" end
+  if type(oid)~="number" or oid%1~=0 then return false,"Pedido invalido" end
+  local o=order(oid)
+  if not o then return false,"Pedido inexistente" end
+  if o.status=="ready" or o.status=="collected" then return true end
+  if o.status~="preparing" or o.mode~="manual" or not o.paid then return false,"El pedido no admite entrega manual" end
+  local k=cfg.kiosks[o.kiosk];if not k then return false,"Kiosco no configurado" end
+  local ok,yes=pcall(function()return E.has(C.items({k.pickup}),E.required(o.lines))end)
+  if not ok or not yes then return false,"Coloca todos los productos en la bandeja del kiosco" end
+  mark(o,"ready","Entrega manual confirmada por trabajador #"..id)
+  return true
+end
+local lastSync,lastCheckout,lastWorker={},{},{}
 local function handle(id,msg)
-  if type(msg)~="table" or (not cfg.kiosks[id] and not cfg.monitors[id]) then return end
+  if type(msg)~="table" or type(id)~="number" then return end
   local now=os.epoch("utc")
-  if msg.type=="sync" then
-    if lastSync[id] and now-lastSync[id]<1200 then return end
-    lastSync[id]=now;C.send(id,snapshot(id))
-  elseif msg.type=="checkout" and cfg.kiosks[id] then
+  local role=msg.role
+  if role==nil then role=cfg.kiosks[id] and "kiosk" or cfg.monitors[id] and "monitor" or workerAllowed(id) and "worker" or "kiosk" end
+  if role~="kiosk" and role~="monitor" and role~="worker" then return end
+  if msg.type=="sync" or msg.type=="discover" then
+    if lastSync[id] and now-lastSync[id]<800 then return end
+    lastSync[id]=now;C.send(id,snapshot(id,role))
+  elseif msg.type=="checkout" and role=="kiosk" then
     if lastCheckout[id] and now-lastCheckout[id]<1200 then return end
     lastCheckout[id]=now
-    local ok,accepted,res=pcall(checkout,id,msg)
-    if not ok then C.send(id,{type="result",token=msg.token,ok=false,error="Error de periferico: "..tostring(accepted)})
-    else C.send(id,{type="result",token=msg.token,ok=accepted,order=accepted and res or nil,error=not accepted and res or nil}) end
-    C.send(id,snapshot(id))
+    local r={type="result",role="kiosk",server=cfg.serverId,token=msg.token,ok=false}
+    if not cfg.kiosks[id] then r.error="Configura kiosks["..id.."] en el servidor"
+    else
+      local ok,accepted,res=pcall(checkout,id,msg)
+      if not ok then r.error="Error de periferico: "..tostring(accepted)
+      else r.ok=accepted;r.order=accepted and res or nil;r.error=not accepted and res or nil end
+    end
+    C.send(id,r);C.send(id,snapshot(id,"kiosk"))
+  elseif msg.type=="worker_ready" and role=="worker" then
+    if lastWorker[id] and now-lastWorker[id]<1000 then return end
+    lastWorker[id]=now
+    local ok,accepted,err=pcall(workerReady,id,msg.orderId)
+    C.send(id,{type="worker_result",role="worker",server=cfg.serverId,orderId=msg.orderId,ok=ok and accepted or false,error=ok and err or tostring(accepted)})
+    C.send(id,snapshot(id,"worker"))
   end
 end
 local periodicCursor=0
@@ -659,23 +728,24 @@ local function render()
   screen:text(12,460,C.clip(message,75),13,p.yellow)
   screen:finish()
 end
-local tick=os.startTimer(0.25);local cycles=0
+local tick=os.startTimer(MB_FRAME);local lastPeriodic=0
 local dirty=true
 while true do
   local e,a,b,c=os.pullEvent()
   if e=="rednet_message" and c==cfg.protocol then
     local ok,err=pcall(handle,a,b)
     if not ok then message=tostring(err);dirty=true end
-    if type(b)=="table" and b.type=="checkout" and cfg.kiosks[a] then dirty=true end
+    if type(b)=="table" and (b.type=="checkout" or b.type=="worker_ready") then dirty=true end
   elseif e=="timer" and a==tick then
-    cycles=cycles+1
     if screen:touch() then dirty=true end
-    if cycles%12==0 then
+    local now=os.epoch("utc")
+    if now-lastPeriodic>=3000 then
+      lastPeriodic=now
       local ok,err=pcall(periodic);if not ok then message=tostring(err) end;dirty=true
     end
     if dirty then render();dirty=false end
     screen:present()
-    tick=os.startTimer(0.25)
+    tick=os.startTimer(MB_FRAME)
   elseif tab=="edit" and focus and (e=="char" or e=="paste") then
     local limit=focus=="item" and 100 or focus=="price" and 8 or 32
     edit[focus]=(edit[focus]..tostring(a)):sub(1,limit);dirty=true
