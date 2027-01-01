@@ -6,7 +6,7 @@
 local bundled = {
   court_common = [=[
 local M={}
-M.VERSION="3.0-beta.1"
+M.VERSION="3.0-beta.2"
 M.MAX_DEFENDANTS=10
 M.MAX_TEXT=4000
 M.MAX_FACTS=16000
@@ -391,9 +391,34 @@ function M.client(c,role)
  local route=C.route(role,c);local proto=C.protocol(c.room);local sid=nil
  local obj={}
  local cachedState, stateToken
+ local function discover()
+  -- Discover every host in this room, then authenticate a read-only probe.
+  for attempt=1,3 do
+   local candidates={rednet.lookup(proto)}
+   local requests={}
+   for _,id in ipairs(candidates) do
+    if type(id)=="number" then
+     local req=nonce();requests[id]=req
+     rednet.send(id,M.seal(c.room,route,c.secret,id,{request=req,op="discover",args={}}),proto)
+    end
+   end
+   local deadline=C.now()+3000
+   while next(requests) and C.now()<deadline do
+    local id,msg=rednet.receive(proto,math.max(0.05,(deadline-C.now())/1000))
+    if not id then break end
+    if requests[id] and type(msg)=="table" and msg.route==route then
+     local body=M.open(msg,c.room,c.secret,id)
+     if body and body.request==requests[id] and body.ok and type(body.value)=="table" and body.value.service=="court3_server" then
+      cachedState=nil;stateToken=nil;return id
+     end
+    end
+   end
+   if attempt<3 then sleep(0.5) end
+  end
+ end
  function obj.call(op,args,timeout)
-  if not sid then sid=rednet.lookup(proto,"court3_server") end
-  if not sid then return nil,"Servidor judicial no encontrado" end
+  if not sid then sid=discover() end
+  if not sid then return nil,"Servidor judicial no encontrado o codigo incorrecto. Sala: "..c.room end
   local req=nonce();args=args or {};if op=="state" then args.stateToken=stateToken end;local p=M.seal(c.room,route,c.secret,sid,{request=req,op=op,args=args})
   rednet.send(sid,p,proto)
   local endTime=C.now()+(timeout or 15)*1000
@@ -497,7 +522,7 @@ return S
 
 -- Instalador integrado: solo genera los modulos internos que necesita este terminal.
 -- No modifica los expedientes, la configuracion ni las claves existentes.
-local root = "/.aicourt3_modules/3.0-beta.1"
+local root = "/.aicourt3_modules/3.0-beta.2"
 local env = _ENV
 assert(package and package.preload and package.loaded, "Ejecuta este script desde la shell de CC:Tweaked")
 if not fs.exists(root) then fs.makeDir(root) end
@@ -645,6 +670,7 @@ while true do
    local body=N.open(p,c.room,key,sender)
    if body and type(body.request)=="string" and #body.request<=140 and type(body.op)=="string" and type(body.args)=="table" then
     local ok,result=pcall(function()
+     if body.op=="discover" then return {service="court3_server"} end
      if body.op=="state" then
       local t=(role=="defendant" or role=="assistant") and get(id) or active
       if role=="defendant" or role=="assistant" then must(t,"No existe ese juicio");E.checkRole(t,role,n,sender)end
