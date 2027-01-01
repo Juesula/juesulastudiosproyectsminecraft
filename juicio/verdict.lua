@@ -1,5 +1,5 @@
--- AI COURT 3.0 beta.1 | verdict
--- Pantalla individual de sentencia: introduce sala, estrado y codigo del juez.
+-- AI COURT 3.0 beta.3 | verdict
+-- Pantalla individual de sentencia: asignacion automatica por ordenador.
 -- Copia solo este archivo al ordenador correspondiente. Ejecuta verdict desde la shell.
 -- Requiere CC:Tweaked; DirectGPU es opcional, excepto para el modo visual por pixeles.
 -- No requiere copiar ningun otro archivo Lua. Los modulos se instalan automaticamente.
@@ -28,11 +28,17 @@ function M.run(role)
    offset=offset+#p.items
   end
  end
- local joined=false
  while true do
   local ok,err=pcall(function()
-   if not joined then rpc("join");joined=true end
    local s=rpc("state")
+   if s.waiting or s.empty then
+    local selected=ui.choose("Esperando comparecencia",s.message or "Aun no hay juicio",{{id="config",label="Cambiar nombre / sala"}},3)
+    if selected=="config" then
+     for _,p in ipairs({path,path..".bak",path..".tmp"})do if fs.exists(p) then fs.delete(p)end end
+     error("EXIT_COURT",0)
+    end
+    return
+   end
    local opts={};local function add(id,label,detail)opts[#opts+1]={id=id,label=label,detail=detail}end
    if s.pending then add("answer","Responder al juez","Pregunta pendiente #"..s.pending.id);add("silence","Guardar silencio","Sin inferir culpabilidad")end
    if s.phase~="final" and s.phase~="suspended" then
@@ -40,7 +46,7 @@ function M.run(role)
     if s.self.helper then add("team","Mensaje privado de equipo")end
     if s.self.lawyer=="private" then add("consult","Consultar a abogado IA","Privado")end
    elseif s.phase=="final" and s.verdict then add("verdict","Ver resultado y fundamentos");add("appeal","Impugnar sentencia");if #(s.appeals or {})>0 then add("appeals","Revisiones de impugnacion")end end
-   add("act","Consultar el acta");add("rules","Normas del juicio");add("sources","Fuentes consultadas");add("team_view","Buzon privado");add("public","Ultima intervencion");add("config","Cambiar juicio / terminal")
+   add("act","Consultar el acta");add("rules","Normas del juicio");add("sources","Fuentes consultadas");add("team_view","Buzon privado");add("public","Ultima intervencion");add("config","Cambiar nombre / sala")
    local selected,why=ui.choose(s.self.name.."  /  ESTRADO "..c.slot,C.label(s.phase).." | #"..C.id(s.id).." | "..#(s.requests or {}).." solicitudes",opts,4)
    if not selected then if why=="back" then local x=ui.choose("Cerrar terminal","La sesion queda registrada.",{{id="exit",label="Salir"},{id="stay",label="Volver"}});if x=="exit" then error("EXIT_COURT",0)end end;return end
    if selected=="answer" then
@@ -68,16 +74,16 @@ function M.run(role)
   end)
   if not ok then
    if tostring(err):find("EXIT_COURT",1,true)then return end
-   joined=false;ui.notice("Conexion u operacion detenida",err)
+   if tostring(err):find("Servidor",1,true) then ui.busy("Reconectando",tostring(err));sleep(2)else ui.notice("Operacion detenida",err)end
   end
  end
 end
-function M.screen(role)
- local c=C.config(role);local r=N.client(c,role);local ui=U.new(role,c)
+function M.screen(role,opts)
+ opts=opts or {};local c=opts.config or C.config(role);local r=N.client(c,role);local ui=opts.ui or U.new(role,c)
  local last,animated,opened,page=nil,nil,nil,1;local lastPage=0
- local mon=not ui.gpu and peripheral.find("monitor") or nil
+ local mon=opts.monitor or peripheral.find("monitor")
  local function fallback(s)
-  if not mon then return end
+  if not mon or ui.gpu then return end
   pcall(function()
    mon.setTextScale(1);local w,h=mon.getSize();local v=s.verdict
    local bg=colors.gray;local header="ESPERANDO JUICIO";local body=""
@@ -91,11 +97,12 @@ function M.screen(role)
  end
  while true do
   local s,err=r.call("state")
-  if not s then if last~="offline" then ui.busy("Sala desconectada",err);last="offline"end
+  if not s then if last~="offline" then ui.busy("Sala desconectada",err);fallback({});last="offline"end
+  elseif s.waiting or role=="verdict" and not c.slot then if last~="waiting" then ui.busy("Esperando conexion",s.message or "Esperando estrado");fallback({});last="waiting"end
   else
    if role=="projector" and s.id and s.phase~="registration" and s.speech and s.speech.kind=="opening" and opened~=s.id then opened=s.id;ui.gavel(false)end
-   if s.publication and not s.published and not s.verdict and animated~=s.id then animated=s.id;ui.gavel(true)end
-   local signature=tostring(s.id)..":"..tostring(s.revision)..":"..tostring(s.speech and s.speech.id)..":"..tostring(s.published)..":"..tostring(s.verdict~=nil)..":"..tostring(s.replay)
+   if role=="projector" and s.publication and not s.published and not s.verdict and animated~=s.id then animated=s.id;ui.gavel(true)end
+   local signature=tostring(s.id)..":"..tostring(s.revision)..":"..tostring(s.speech and s.speech.id)..":"..tostring(s.published)..":"..tostring(s.verdict~=nil)..":"..tostring(s.replay)..":"..tostring(c.slot)
    if last~=signature then page=1;lastPage=C.now()
    elseif role=="projector" and C.now()-lastPage>8500 then page=page+1;lastPage=C.now()
    else end
@@ -110,7 +117,7 @@ return M
 ]=],
   court_common = [=[
 local M={}
-M.VERSION="3.0-beta.1"
+M.VERSION="3.0-beta.3"
 M.MAX_DEFENDANTS=10
 M.MAX_TEXT=4000
 M.MAX_FACTS=16000
@@ -141,34 +148,38 @@ function M.recover(path)
  return best
 end
 function M.config(role)
- local name="aicourt3_"..role..".json";local c=M.recover(name)
- if not c then c={};print("AI COURT 3.0 - "..role);write("Sala (ej. supremo): ");c.room=M.trim(read())
-  if not c.room:match("^[%w_-]+$") or #c.room>40 then error("ID de sala invalido")end
-  if role=="server" or role=="judge" then
-   print("Clave maestra compartida entre servidor y juez (minimo 32 caracteres aleatorios):")
-   c.secret=M.trim(read("*"));if #c.secret<32 then error("Clave demasiado corta. Genera una clave aleatoria de 32+ caracteres fuera de Minecraft.") end
-  elseif role=="projector" then
-   print("Codigo de proyector (del panel de conexiones del juez):");c.secret=M.trim(read("*"))
-  else
-   write("Numero de estrado (1-10): ");c.slot=tonumber(read());if not c.slot or c.slot%1~=0 or c.slot<1 or c.slot>10 then error("Estrado invalido")end
-   if role~="verdict" then write("ID numerico del juicio: ");c.trial=tonumber(read());if not c.trial or c.trial%1~=0 or c.trial<1 then error("ID invalido")end end
-   print("Codigo de acceso (en el panel de conexiones del juez):");c.secret=M.trim(read("*"))
-  end
-  assert(type(c.secret)=="string" and #c.secret>=32,"Codigo invalido")
-  M.write(name,c)
+ local path="aicourt3_"..role..".json";local c=M.recover(path) or {};local changed=c.version~=3
+ -- Preserve the server database room, but discard legacy client routing from beta 1/2.
+ if changed and role~="server" then c.room=nil;c.trial=nil;if role~="verdict" then c.slot=nil end end
+ if role=="server" and not c.room then
+  write("Nombre de sala (Enter = tribunal): ");c.room=M.trim(read());if c.room=="" then c.room="tribunal" end
  end
- assert(type(c.room)=="string" and c.room:match("^[%w_-]+$") and type(c.secret)=="string" and #c.secret>=32,"Configuracion invalida: "..name)
- return c,name
+ if role=="defendant" or role=="assistant" then
+  if not c.name or c.name=="" then
+   repeat write("Tu nombre de jugador: ");c.name=M.trim(read(nil,nil,nil,os.getComputerLabel and os.getComputerLabel() or nil)) until #c.name>0 and #c.name<=40
+   changed=true
+  end
+ end
+ if c.room then assert(c.room:match("^[%w_-]+$") and #c.room<=40,"Sala invalida")end
+ if c.secret then c.secret=nil;changed=true end
+ if changed then c.version=3;c.revision=(c.revision or 0)+1;M.write(path,c)end
+ return c,path
 end
 function M.route(role,c)
  if role=="judge" then return "admin" end
  if role=="projector" then return "projector" end
- if role=="verdict" then return "verdict:"..c.slot end
- return role..":"..c.trial..":"..c.slot
+ return "terminal:"..role
 end
 function M.openNet()
- local modem=peripheral.find("modem");assert(modem,"Conecta un modem al ordenador")
- rednet.open(peripheral.getName(modem))
+ local count=0
+ if peripheral.getNames then
+  for _,name in ipairs(peripheral.getNames())do
+   if peripheral.getType(name)=="modem" or peripheral.hasType and peripheral.hasType(name,"modem") then
+    if pcall(rednet.open,name) then count=count+1 end
+   end
+  end
+ else local modem=peripheral.find("modem");if modem then rednet.open(peripheral.getName(modem));count=1 end end
+ assert(count>0,"Conecta un modem al ordenador")
 end
 function M.protocol(room)return "aicourt3_"..room end
 function M.id(n)return string.format("%06d",n)end
@@ -178,108 +189,74 @@ function M.label(phase)
 end
 return M
 ]=],
-  court_crypto = [=[
--- SHA-256 / HMAC-SHA256 with CC:Tweaked bit32. No external dependencies.
-local M={}
-local B=bit32
-assert(B,"AI Court necesita bit32 (CC:Tweaked)")
-local K={0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2}
-local function pack(n) return string.char(B.rshift(n,24),B.band(B.rshift(n,16),255),B.band(B.rshift(n,8),255),B.band(n,255)) end
-local function add(...) local s=0; for i=1,select("#",...) do s=(s+select(i,...))%4294967296 end;return s end
-function M.sha(s)
- local len=#s*8; s=s..string.char(128)..string.rep("\0",(55-#s)%64)..pack(math.floor(len/4294967296))..pack(len%4294967296)
- local H={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19}
- for off=1,#s,64 do
-  if off>1 and (off-1)%16384==0 and sleep then sleep(0)end
-  local W={}
-  for i=0,15 do local a,b,c,d=s:byte(off+i*4,off+i*4+3);W[i]=a*16777216+b*65536+c*256+d end
-  for i=16,63 do local x,y=W[i-15],W[i-2];W[i]=add(W[i-16],B.bxor(B.rrotate(x,7),B.rrotate(x,18),B.rshift(x,3)),W[i-7],B.bxor(B.rrotate(y,17),B.rrotate(y,19),B.rshift(y,10))) end
-  local a,b,c,d,e,f,g,h=table.unpack(H)
-  for i=0,63 do
-   local t1=add(h,B.bxor(B.rrotate(e,6),B.rrotate(e,11),B.rrotate(e,25)),B.bxor(B.band(e,f),B.band(B.bnot(e),g)),K[i+1],W[i])
-   local t2=add(B.bxor(B.rrotate(a,2),B.rrotate(a,13),B.rrotate(a,22)),B.bxor(B.band(a,b),B.band(a,c),B.band(b,c)))
-   h,g,f,e,d,c,b,a=g,f,e,add(d,t1),c,b,a,add(t1,t2)
-  end
-  local w={a,b,c,d,e,f,g,h};for i=1,8 do H[i]=add(H[i],w[i]) end
- end
- local out={};for i=1,8 do out[i]=pack(H[i]) end;return table.concat(out)
-end
-function M.hex(s) return (s:gsub(".",function(c)return string.format("%02x",c:byte())end)) end
-function M.unhex(s) if type(s)~="string" or #s%2~=0 or s:find("[^0-9a-f]") then return nil end; return (s:gsub("..",function(x)return string.char(tonumber(x,16))end)) end
-function M.hmac(k,msg)
- if #k>64 then k=M.sha(k) end;k=k..string.rep("\0",64-#k)
- local a,b={},{};for i=1,64 do local x=k:byte(i);a[i]=string.char(B.bxor(x,0x36));b[i]=string.char(B.bxor(x,0x5c)) end
- return M.sha(table.concat(b)..M.sha(table.concat(a)..msg))
-end
-function M.equal(a,b) if type(a)~="string" or type(b)~="string" or #a~=#b then return false end;local d=0;for i=1,#a do d=B.bor(d,B.bxor(a:byte(i),b:byte(i)))end;return d==0 end
-function M.routeKey(master,room,route) return M.hex(M.hmac(master,"aicourt3/route/"..room.."/"..route)) end
--- Independent keys, HMAC counter stream and encrypt-then-MAC.
--- Nonce uniqueness is required; application uses a per-boot counter and epoch.
-function M.crypt(key,nonce,data)
- local enc=M.hmac(key,"aicourt3/encryption");local out={}
- for i=1,#data,32 do if i>1 and (i-1)%4096==0 and sleep then sleep(0)end;local ks=M.hmac(enc,nonce..":"..tostring(math.floor((i-1)/32)))
-  local block={};for j=0,math.min(31,#data-i) do block[j+1]=string.char(B.bxor(data:byte(i+j),ks:byte(j+1)))end
-  out[#out+1]=table.concat(block)
- end;return table.concat(out)
-end
-function M.tag(key,header,cipher) return M.hex(M.hmac(M.hmac(key,"aicourt3/authentication"),header.."|"..cipher)) end
-return M
-]=],
   court_net = [=[
 local C=require("court_common")
-local X=require("court_crypto")
-local M={}
+local M={DISCOVERY="aicourt3_discovery_beta3"}
 local serial=0
 local boot=tostring(C.now())..":"..tostring(os.getComputerID())..":"..tostring(math.random(1,2147483647))
 local seen={}
-local function nonce()
- serial=serial+1;return boot..":"..serial..":"..C.now()
-end
-local function header(p) return table.concat({p.v,p.room,p.route,p.from,p.to,p.time,p.nonce},"|") end
-function M.seal(room,route,key,to,body)
- local p={v=3,room=room,route=route,from=os.getComputerID(),to=to,time=C.now(),nonce=nonce()}
+local function nonce() serial=serial+1;return boot..":"..serial..":"..C.now() end
+-- This is intentionally a trusted-network protocol, not authentication/encryption.
+function M.seal(room,route,to,body)
  local raw=textutils.serializeJSON(body);assert(#raw<=60000,"Mensaje demasiado grande")
- p.data=X.hex(X.crypt(key,p.nonce,raw));p.mac=X.tag(key,header(p),p.data);return p
+ return {v=4,room=room,route=route,from=os.getComputerID(),to=to,time=C.now(),nonce=nonce(),data=raw}
 end
-function M.open(p,room,key,sender)
- if type(p)~="table" or p.v~=3 or p.room~=room or p.from~=sender or p.to~=os.getComputerID() or
+function M.open(p,room,sender)
+ if type(p)~="table" or p.v~=4 or p.room~=room or p.from~=sender or p.to~=os.getComputerID() or
  type(p.route)~="string" or #p.route>64 or not p.route:match("^[%w_:]+$") or type(p.time)~="number" or math.abs(C.now()-p.time)>120000 or
- type(p.nonce)~="string" or #p.nonce>140 or not p.nonce:match("^[%d:]+$") or type(p.data)~="string" or #p.data>120000 or type(p.mac)~="string" then return nil end
- if not X.equal(p.mac,X.tag(key,header(p),p.data)) then return nil end
- local replay=p.route..":"..p.nonce
- if seen[replay] then return nil end
- local data=X.unhex(p.data);if not data then return nil end
- local ok,body=pcall(textutils.unserializeJSON,X.crypt(key,p.nonce,data));if not ok or type(body)~="table" then return nil end
- seen[replay]=C.now()
- for k,t in pairs(seen)do if C.now()-t>120000 then seen[k]=nil end end
+ type(p.nonce)~="string" or #p.nonce>140 or not p.nonce:match("^[%d:]+$") or type(p.data)~="string" or #p.data>60000 then return nil end
+ local key=sender..":"..p.route..":"..p.nonce
+ if seen[key] then return nil end
+ local ok,body=pcall(textutils.unserializeJSON,p.data);if not ok or type(body)~="table" then return nil end
+ seen[key]=C.now();for k,t in pairs(seen)do if C.now()-t>120000 then seen[k]=nil end end
  return body
 end
-function M.key(master,room,route) return route=="admin" and master or X.routeKey(master,room,route) end
 function M.client(c,role)
  C.openNet()
- local route=C.route(role,c);local proto=C.protocol(c.room);local sid=nil
- local obj={}
- local cachedState, stateToken
+ local route=C.route(role,c);local sid,room=nil,nil;local obj={}
+ local cached,token
+ local function discover()
+  local challenge=nonce()
+  rednet.broadcast({v=4,discovery=true,room=c.room,challenge=challenge},M.DISCOVERY)
+  local deadline=C.now()+1800;local found={}
+  while C.now()<deadline do
+   local id,msg=rednet.receive(M.DISCOVERY,math.max(.05,(deadline-C.now())/1000))
+   if not id then break end
+   if type(msg)=="table" and msg.v==4 and msg.discoveryReply and msg.challenge==challenge and msg.service=="court3_server" and type(msg.room)=="string" and msg.room:match("^[%w_-]+$") and (not c.room or c.room==msg.room) then found[id]=msg.room end
+  end
+  local id,r=next(found)
+  if not id then return nil,"Servidor judicial no encontrado; buscando automaticamente..." end
+  if next(found,id) then return nil,"Hay varias salas. Configura room en el JSON local para elegir una." end
+  sid,room=id,r;c.room=r;return true
+ end
  function obj.call(op,args,timeout)
-  if not sid then sid=rednet.lookup(proto,"court3_server") end
-  if not sid then return nil,"Servidor judicial no encontrado" end
-  local req=nonce();args=args or {};if op=="state" then args.stateToken=stateToken end;local p=M.seal(c.room,route,c.secret,sid,{request=req,op=op,args=args})
-  rednet.send(sid,p,proto)
-  local endTime=C.now()+(timeout or 15)*1000
-  while C.now()<endTime do
-   local id,msg=rednet.receive(proto,math.max(0.05,(endTime-C.now())/1000))
+  if not sid then local ok,e=discover();if not ok then return nil,e end end
+  local req=nonce();args=args or {};args._name=c.name;args._trial=c.trial;args._slot=c.slot
+  if op=="state" then args.stateToken=token end
+  rednet.send(sid,M.seal(room,route,sid,{request=req,op=op,args=args}),C.protocol(room))
+  local deadline=C.now()+(timeout or 8)*1000
+  while C.now()<deadline do
+   local id,msg=rednet.receive(C.protocol(room),math.max(.05,(deadline-C.now())/1000))
    if not id then break end
    if id==sid and type(msg)=="table" and msg.route==route then
-    local body=M.open(msg,c.room,c.secret,id)
-    if body and body.request==req then if body.ok then
+    -- Parallel RPCs can see the same Rednet event: check correlation before consuming its nonce.
+    local ok,preview=pcall(textutils.unserializeJSON,msg.data or "")
+    if ok and type(preview)=="table" and preview.request==req then
+     local b=M.open(msg,room,id)
+     if b then
+      if not b.ok then return nil,b.error or "Operacion rechazada" end
+      local v=b.value
       if op=="state" then
-       if body.value.unchanged and cachedState then return cachedState end
-       cachedState=body.value;stateToken=body.value.stateToken
+       if v.unchanged and cached then return cached end
+       cached=v;token=v.stateToken
+       if role~="judge" and role~="projector" then c.trial=v.id;c.slot=v._slot or c.slot end
       end
-      return body.value else return nil,body.error or "Operacion rechazada"end end
+      return v
+     end
+    end
    end
   end
-  sid=nil;return nil,"Sin respuesta autenticada. Comprueba sala, codigo y servidor."
+  sid=nil;cached=nil;token=nil;return nil,"Servidor sin respuesta; reconectando automaticamente."
  end
  return obj
 end
@@ -316,20 +293,42 @@ local function speaker(s,p)
  if s.role=="assistant" then return "AYUDANTE "..n,C.PALETTE[n] or P.muted end
  return "JUEZ",P.gold
 end
-function U.new(role,c)
+function U.new(role,c,opts)
+ opts=opts or {}
  local self={role=role,hit={},last=nil,font="SansSerif"}
  local gpu=peripheral.find("directgpu")
+ local function log(err)
+  self.error=tostring(err);local f=fs.open("aicourt3_gpu_error.txt","a");if f then f.writeLine(role..": "..self.error);f.close()end
+  if not opts.silent then print("DirectGPU: "..self.error)end
+ end
+ local function nativeScreen(title,sub)if not opts.silent then native(title,sub)end end
  if gpu then
   local ok,err=pcall(function()
-   self.gpu=gpu;local ids=gpu.listDisplays()
-   self.id=tonumber(c.gpu_display) or (ids and ids[1]) or gpu.autoDetectAndCreateDisplay(1.0)
+   self.gpu=gpu
+   local world=role=="projector" or role=="verdict"
+   local wanted=world and tonumber(c.projector_display) or tonumber(c.gpu_display)
+   for _,id in pairs(gpu.listDisplays() or {})do
+    local inf=gpu.getDisplayInfo(id)
+    -- DirectGPU 1.0.25 GUI/map displays have the off-world Y sentinel.
+    local isWorld=type(inf.y)=="number" and inf.y>-100000
+    if id~=opts.exclude and ((world and isWorld) or (not world and inf.y and not isWorld)) then
+     if not self.id or id==wanted then self.id=id end
+    end
+   end
+   if not self.id then
+    if world then self.id=gpu.autoDetectAndCreateDisplay(1.0)
+    elseif gpu.createDisplay then self.id=gpu.createDisplay("gui",900,500)
+    else self.id=(gpu.listDisplays() or {})[1]end
+   end
+   assert(type(self.id)=="number" and self.id>=0 and self.id~=opts.exclude,"No hay pantalla independiente")
    local inf=gpu.getDisplayInfo(self.id)
+   if world then assert(not inf.y or inf.y>-100000,"La pantalla publica no puede usar la GUI privada")end
    self.scale=math.min(inf.pixelWidth/900,inf.pixelHeight/500)
    assert(self.scale>0,"Resolucion invalida")
    self.ox=math.floor((inf.pixelWidth-900*self.scale)/2);self.oy=math.floor((inf.pixelHeight-500*self.scale)/2)
-   pcall(gpu.enableMouseEvents,self.id,true,false)
+   if not world then pcall(gpu.enableMouseEvents,self.id,true,false)end
   end)
-  if not ok then self.gpu=nil;print("DirectGPU no disponible: "..tostring(err))end
+  if not ok then self.gpu=nil;log(err)end
  end
  function self.rect(x,y,w,h,col)
   self.gpu.fillRect(self.id,self.ox+math.floor(x*self.scale),self.oy+math.floor(y*self.scale),math.max(1,math.floor(w*self.scale)),math.max(1,math.floor(h*self.scale)),rgb(col))
@@ -359,7 +358,7 @@ function U.new(role,c)
  function self.render(fn)
   if not self.gpu then return false end
   local ok,err=pcall(function()fn();self.gpu.updateDisplay(self.id)end)
-  if not ok then self.gpu=nil;print("DirectGPU: "..tostring(err)..". Modo terminal.")end
+  if not ok then self.gpu=nil;log(err)end
   return ok
  end
  function self.choose(title,sub,actions,timeout)
@@ -433,7 +432,7 @@ function U.new(role,c)
   self.last=nil
  end
  function self.notice(title,msg)self.view(title,tostring(msg or ""))end
- function self.busy(title,msg)self.last=nil;native(title,msg);self.render(function()self.base("PROCESANDO",title,msg);self.rect(28,155,844,205,P.panel);self.lines(48,201,wrap(msg,65),6,P.white,24,34)end)end
+ function self.busy(title,msg)self.last=nil;nativeScreen(title,msg);self.render(function()self.base("PROCESANDO",title,msg);self.rect(28,155,844,205,P.panel);self.lines(48,201,wrap(msg,65),6,P.white,24,34)end)end
  function self.public(s,page)
   if s.empty then self.busy("Sala preparada","Esperando expediente.");return end
   local speech=s.speech or {};local who,col=speaker(speech,s.participants or {})
@@ -441,7 +440,7 @@ function U.new(role,c)
   local source=s.source and not s.publication and s.source or nil
   local maxLines=10;local lines=wrap(text,source and 43 or 70);local max=math.max(1,math.ceil(#lines/maxLines))
   page=(page-1)%max+1
-  native(who,C.label(s.phase));print(text);if source then print("\nFUENTE: "..source.title.."\n"..source.url)end
+  if not opts.silent then native(who,C.label(s.phase));print(text);if source then print("\nFUENTE: "..source.title.."\n"..source.url)end end
   self.render(function()
    self.base(s.replay and "ARCHIVO / REPRODUCCION" or "AUDIENCIA PUBLICA","#"..C.id(s.id).."  "..s.title,C.label(s.phase))
    self.rect(28,146,source and 530 or 844,302,P.panel);self.rect(28,146,4,302,col)
@@ -461,7 +460,7 @@ function U.new(role,c)
   if p then label,col="EN PROCESO",P.gold end
   if v then if v.outcome=="absolved" then label,col="ABSUELTO",P.good elseif v.outcome=="convicted" then label,col="CONDENADO",P.bad else label,col="INDETERMINADO",P.amber end end
   local name=p and p.name or "Sin participante"
-  native("ESTRADO "..slot,name);print(label);if v then print(v.reason)end
+  if not opts.silent then native("ESTRADO "..slot,name);print(label);if v then print(v.reason)end end
   self.render(function()
    self.base("VEREDICTO INDIVIDUAL","ESTRADO "..slot,name)
    self.rect(28,149,844,293,P.panel);self.rect(28,149,844,8,col);self.text(52,220,label,col,51,true)
@@ -483,7 +482,7 @@ function U.new(role,c)
    end)
    sleep(.09)
   end
-  if sp then pcall(sp.playSound,"minecraft:block.wood.place",2,0.65)end
+  if sp and role~="verdict" then pcall(sp.playSound,"minecraft:block.wood.place",2,0.65)end
   sleep(.3);self.last=nil
  end
  return self
@@ -494,7 +493,7 @@ return U
 
 -- Instalador integrado: solo genera los modulos internos que necesita este terminal.
 -- No modifica los expedientes, la configuracion ni las claves existentes.
-local root = "/.aicourt3_modules/3.0-beta.1"
+local root = "/.aicourt3_modules/3.0-beta.3"
 local env = _ENV
 assert(package and package.preload and package.loaded, "Ejecuta este script desde la shell de CC:Tweaked")
 if not fs.exists(root) then fs.makeDir(root) end
